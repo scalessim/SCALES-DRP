@@ -613,6 +613,8 @@ class ProcessMonochrom(BasePrimitive):
                     lmin=2.88
                     lmax=4.17
                     length=1756
+                #shift the search window to where the traces are in this scan (measure_medres_yoffset)
+                y0 = y0 + getattr(self, 'medres_yoff', 0.0)
                 ycent,ymin,ymax=self.get_spot_yrange_medres(lams_u[ii],y0=y0,lam0=lam0,chy=chy,lmin=lmin,lmax=lmax,length=length)
 
                 dy = (ymax-ymin)*0.5
@@ -676,6 +678,65 @@ class ProcessMonochrom(BasePrimitive):
 
         return spots
 
+    def measure_medres_yoffset(self, names, lams_u, meanim, mfilt, nsamp=7, rowdist=26, minrow=80):
+        """
+        Offset in y (px, measured - model) of the MedRes traces from the trace model
+        (medres_trace_params), so that the +-250 px spot-search window of
+        find_all_spots_names follows the traces when the IFS image has moved between
+        scans (MedRes-K: middle row at y~194 at 2.030 um in the June 2026 scan, ~375 in
+        November 2026, which left the top row outside the window).
+
+        Uses up to nsamp masters spread over the middle 60% of the scan. In each, peaks
+        of the smoothed background-subtracted image (> 8 sigma) are kept if they have
+        >= minrow peaks within 15 px in y (the row test of find_all_spots_names), and
+        grouped into rows split by gaps > rowdist px. With 3 rows (the 3 largest if
+        more), the middle row's median y minus the model y at that wavelength is one
+        estimate. Returns the median estimate, or 0 if no master shows 3 rows.
+        """
+        tp = self.medres_trace_params(mfilt)
+        n = len(names)
+        if n == 0:
+            return 0.0
+        idx = np.unique(np.round(np.linspace(0.2*(n-1), 0.8*(n-1), min(nsamp, n))).astype(int))
+        offs = []
+        for k in idx:
+            im = np.nan_to_num(np.asarray(self.load_calim(names[k], meanim), dtype=float))
+            sm = gaussian_filter(im, 1.2)
+            med = np.median(sm)
+            sig = 1.4826*np.median(np.abs(sm-med))
+            pk = peak_local_max(sm, min_distance=5, threshold_abs=med+8*sig, exclude_border=5)
+            y = np.sort(pk[:, 0].astype(float))
+            if len(y) == 0:
+                self.logger.info(f"MedRes y offset: no peaks in master at {lams_u[k]:.4f} um")
+                continue
+            nnear = np.searchsorted(y, y+15, side='right') - np.searchsorted(y, y-15, side='left')
+            y = y[nnear >= minrow]
+            rows = [g for g in np.split(y, np.where(np.diff(y) > rowdist)[0]+1) if len(g) >= minrow]
+            if len(rows) < 3:
+                self.logger.info(f"MedRes y offset: {len(rows)} rows of traces in master at "
+                                 f"{lams_u[k]:.4f} um, skipped")
+                continue
+            rows = sorted(sorted(rows, key=len)[-3:], key=np.median)
+            ymod = self.get_spot_yrange_medres(lams_u[k], y0=tp['y0'], lam0=tp['lam0'], chy=tp['chy'],
+                                               lmin=tp['lmin'], lmax=tp['lmax'], length=tp['length'])[0]
+            offs.append(np.median(rows[1]) - ymod)
+            self.logger.info(f"MedRes y offset: master at {lams_u[k]:.4f} um, rows at y = "
+                             f"{[int(round(np.median(r))) for r in rows]}, model middle row {ymod:.0f}, "
+                             f"offset {offs[-1]:+.1f} px")
+        if len(offs) == 0:
+            self.logger.warning("MedRes y offset: no master showed 3 rows of traces; using the "
+                                "trace model as it is (offset 0)")
+            return 0.0
+        off = float(np.median(offs))
+        spread = float(np.max(offs) - np.min(offs))
+        self.logger.info(f"MedRes traces are {off:+.1f} px from the {mfilt} trace model in y "
+                         f"(median of {len(offs)} masters, spread {spread:.1f} px); the spot "
+                         f"search window is shifted by this")
+        if spread > 20:
+            self.logger.warning(f"MedRes y offset: estimates spread over {spread:.1f} px "
+                                f"({np.round(offs, 1).tolist()})")
+        return off
+
     def find_all_spots_names(self, names, lams_u, meanim,
                              min_distance=15, thresh=50,
                              plot_im=False, sigma=0.8,medres=False,
@@ -716,6 +777,8 @@ class ProcessMonochrom(BasePrimitive):
                     lmin=2.88
                     lmax=4.17
                     length=1756
+                #shift the search window to where the traces are in this scan (measure_medres_yoffset)
+                y0 = y0 + getattr(self, 'medres_yoff', 0.0)
                 ycent,ymin,ymax=self.get_spot_yrange_medres(lams_u[ii],y0=y0,lam0=lam0,chy=chy,lmin=lmin,lmax=lmax,length=length)
 
                 dy = (ymax-ymin)*0.5
@@ -4584,77 +4647,13 @@ class ProcessMonochrom(BasePrimitive):
             flatinds = self.gen_sparse_inds(xs,ys,xe,ye)
         return flatinds,vals
 
-    def gen_imgs_gaussfit(self,interp_arr,cut=0.05,cropsize=8):
-        """
-        Function to take gaussian spots and turn them into weights for a sparse
-        extraction matrix.
-        """
-
-        ims = []
-        for ll in range(len(interp_arr)):
-            self.logger.info('doing wavelength slice '+str(ll))
-            imslice = np.zeros([2048,2048])
-            for yy in range(len(interp_arr[0])):
-                for xx in range(len(interp_arr[0,0])):
-                    gauss_pars = interp_arr[ll,yy,xx]
-                    if True not in np.isnan(gauss_pars):
-                        amplitude=gauss_pars[0]
-                        x_mean=gauss_pars[1]
-                        y_mean=gauss_pars[2]
-                        x_stddev=gauss_pars[3]
-                        y_stddev=gauss_pars[4]
-                        theta=gauss_pars[5]
-
-                        fitted_model = Gaussian2D(amplitude=gauss_pars[0],
-                                         x_mean=gauss_pars[1],
-                                         y_mean=gauss_pars[2],
-                                         x_stddev=gauss_pars[3],
-                                         y_stddev=gauss_pars[4],
-                                         theta=gauss_pars[5])
-
-                        #ys = int(y_mean-3*y_stddev)
-                        #ye = int(y_mean+3*y_stddev)
-                        #xs = int(x_mean-3*x_stddev)
-                        #xe = int(x_mean+3*x_stddev)
-                        ys = int(y_mean-cropsize/2)
-                        ye = int(y_mean+cropsize/2)
-                        xs = int(x_mean-cropsize/2)
-                        xe = int(x_mean+cropsize/2)
-
-                        if ys<0: ys=0
-                        if ye>2047:ye=2047
-                        if xs<0: xs=0
-                        if xe>2047: xe=2047
-
-                        if xe < 0:
-                            continue
-                        if ye < 0:
-                            continue
-                        if xs > 2047:
-                            continue
-                        if ys > 2047:
-                            continue
-                        if ye-ys <= 0:
-                            continue
-                        if xe-xs <= 0:
-                            continue
-
-                        y, x = np.mgrid[ys:ye,xs:xe]
-                        modspot = fitted_model(x,y)
-                        modspot[np.where(modspot < cut*np.max(modspot))]=0
-
-                        imslice[ys:ye,xs:xe]+=modspot
-            ims.append(imslice)
-
-        return np.array(ims)
-
     def crop_sparse_vals(self,image,xs,xe,ys,ye,cut=0.05,method='optimal'):
         """
         Function to crop lenslet PSFs down and then only select pixels above
         a certain flux threshold
         """
         #a copy: cutting and normalising a view would overwrite the input image
-        #(it used to, so the stack passed on to make_lsf_lflat had unit-sum spots)
+        #(it used to, so the stack passed on to the lflat/LSF step had unit-sum spots)
         cropped = np.array(image[ys:ye,xs:xe], dtype=float)
 
         cropped[np.where(cropped < cut*np.max(cropped))]=0
@@ -5209,43 +5208,206 @@ class ProcessMonochrom(BasePrimitive):
             self.logger.info(f"{scmode}: {n} interpolated rectmat channels (medres_intp_nchan)")
         return n
 
-    def make_lsf_lflat(self,rmat,ims_cal,lams,ny,nx,meanim=None):
-        """
-        Extract every master with rmat: lsf[ii] is the cube from master ii, and the
-        lenslet flat is the median over ii of its own wavelength slice.
+    ###################### lenslet flats and line spread functions ######################
+    #All rectmat rows are unit-sum detector profiles P_k (gen_QL_rectmat[_interpd],
+    #AnK_rectmat), and reduce_scales extracts with Horne (scbasic.optimal_extract_horne),
+    #F_k = sum_i P_ki d_i / sum_i P_ki^2 (with uniform variance). The lflats and LSFs
+    #are made with the same operator, so the flat cancels the throughput exactly as the
+    #science extraction measures it. (They used to be the plain product rmat.d, which
+    #differs from Horne by the per-template factor sum_i P_ki^2.)
 
-        ims_cal: the master filenames (with meanim, the mean master for the
-        background subtraction), loaded one at a time, or the images themselves.
-        Each template reads master ii along the whole trace, not just inside the
-        spot's own crop, so the spot crops are not enough here.
-        """
-        names = np.ndim(ims_cal) == 1
-        lsfcube = []
-        lensflatcube = []
-        for ii in range(len(ims_cal)):
-            im = self.load_calim(ims_cal[ii],meanim) if names else ims_cal[ii]
-            scube = np.array(rmat*np.ravel(im)).reshape([len(lams),ny,nx])
-            scube_lsf = scube
-            #lflat = np.max(scube,axis=0)
-            lflat = scube[ii]
-            lsfcube.append(scube_lsf)
-            lensflatcube.append(lflat)
-        lensflat = np.median(lensflatcube,axis=0)
-        return np.array(lsfcube),np.array(lensflat)
+    @staticmethod
+    def horne_norm(rmat):
+        """Horne denominator with uniform variance, sum_i P_ki^2, for every row of a
+        profile rectmat (0 for rows with no template)."""
+        return np.asarray(rmat.multiply(rmat).sum(axis=1)).ravel()
 
-    def make_lsf_lflat_interpd(self,rmat,interp_arr,lams,ny,nx,cut=0.1,cropsize=8):
-        lsfcube = []
-        lensflatcube = []
-        imgs = np.array(self.gen_imgs_gaussfit(interp_arr,cut=cut,cropsize=cropsize))
-        for ii in range(len(imgs)):
-            self.logger.info("Doing LSF and lensflat "+str(ii)+"/"+str(len(imgs)))
-            scube = np.array(rmat*imgs[ii].flatten()).reshape([len(lams),ny,nx])
-            #scube_lsf = scube/np.max(scube,axis=0)
-            lflat = scube[ii]
-            lsfcube.append(scube)
-            lensflatcube.append(lflat)
-        lensflat = np.median(lensflatcube,axis=0)
-        return np.array(lsfcube),np.array(lensflat)
+    @staticmethod
+    def horne_extract(rmat, im, norm):
+        """Horne optimal extraction with uniform pixel variance (as
+        scbasic.optimal_extract_horne with constant sigma): sum_i P_ki d_i / norm_k.
+        rmat (nrows, npix), norm from horne_norm (same rows). Rows with no
+        template are NaN."""
+        num = rmat @ np.ravel(im).astype(np.float64)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            return np.where(norm > 0, num/norm, np.nan)
+
+    def extract_masters_lflat(self, imnames, meanim, ny, nx, opt_rmat, flux_rmats):
+        """
+        One pass over the real monochromator masters (each loaded once), Horne
+        extraction with uniform variance:
+          - opt_rmat (rows lensx + lensy*nx + m*nx*ny, templates cut from the masters'
+            own spots): every master's whole cube -> the OPT LSF, lsf[m] = cube of
+            master m; the OPT lflat is lsf[m, m];
+          - flux_rmats {name: rectmat on the master wavelengths}: only master m's own
+            channel, i.e. each lenslet's flux at lams[m] measured with that template
+            family. With unit-sum templates and uniform variance, Horne is the
+            least-squares amplitude of the template, so this is a flux fit with the
+            family's own profile (no Gaussian amplitude involved).
+        Each template reads master m along the whole trace (neighbouring spots
+        included, as the science extraction does), so the spot crops are not enough.
+
+        Returns lsf (nm, nm, ny, nx) float32 and {name: flux (nm, ny, nx)}.
+        """
+        nm, nl = len(imnames), ny*nx
+        opt_norm = self.horne_norm(opt_rmat)
+        blocks = {}
+        for key, rm in flux_rmats.items():
+            if rm.shape[0] != nm*nl:
+                raise ValueError(f"{key} rectmat has {rm.shape[0]} rows, expected "
+                                 f"{nm}*{nl} (one channel per master)")
+            blk = [rm[m*nl:(m+1)*nl] for m in range(nm)]
+            blocks[key] = (blk, [self.horne_norm(b) for b in blk])
+        lsf = np.full((nm, nm, ny, nx), np.nan, dtype=np.float32)
+        flux = {key: np.full((nm, ny, nx), np.nan) for key in flux_rmats}
+        for m in range(nm):
+            if m % 20 == 0 or m == nm-1:
+                self.logger.info(f"extracting master {m+1}/{nm} for the lflats and LSFs")
+            im = self.load_calim(imnames[m], meanim)
+            lsf[m] = self.horne_extract(opt_rmat, im, opt_norm).reshape(nm, ny, nx)
+            for key, (blk, nrm) in blocks.items():
+                flux[key][m] = self.horne_extract(blk[m], im, nrm[m]).reshape(ny, nx)
+        return lsf, flux
+
+    def interp_lenslet_flux(self, lams_in, flux, lams_out, deg=3, min_frac=0.5,
+                            clip=3.0):
+        """
+        Carry each lenslet's measured flux from the master wavelengths to lams_out.
+
+        flux = S(lam) * t(lam, lenslet). S, the median over lenslets at each master,
+        is common to every lenslet (monochromator and lamp spectrum, filter, grating
+        and detector response), so it is interpolated linearly between masters and
+        keeps any structure it has. t = flux / S, each lenslet's throughput relative
+        to the median, varies slowly with wavelength and is fitted with a degree-deg
+        polynomial (one clipping pass at clip sigma), so the noise of individual
+        masters does not carry into the flats. Beyond the range of masters a lenslet
+        was measured in, both are held at their end values (no extrapolation).
+        Lenslets measured in fewer than max(deg+2, min_frac*nm) masters are NaN.
+
+        flux: (nm, ny, nx). Returns (nout, ny, nx).
+        """
+        lams_in = np.asarray(lams_in, float)
+        lams_out = np.asarray(lams_out, float)
+        nm, ny, nx = flux.shape
+        F = np.asarray(flux, float).reshape(nm, -1)
+        good = np.isfinite(F) & (F > 0)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            S = np.nanmedian(np.where(good, F, np.nan), axis=1)
+        okS = np.isfinite(S) & (S > 0)
+        out = np.full((len(lams_out), F.shape[1]), np.nan)
+        if okS.sum() < 2:
+            self.logger.warning("interp_lenslet_flux: fewer than 2 masters with a "
+                                "median flux; lenslet fluxes left NaN")
+            return out.reshape(len(lams_out), ny, nx)
+        o = np.argsort(lams_in[okS])
+        S_out = np.interp(lams_out, lams_in[okS][o], S[okS][o])
+        good &= okS[:, None]
+        with np.errstate(invalid='ignore', divide='ignore'):
+            T = F / S[:, None]
+        #fit in a centred, scaled wavelength for a well-conditioned polynomial
+        l0 = 0.5*(lams_in.min() + lams_in.max())
+        dl = max(0.5*(lams_in.max() - lams_in.min()), 1e-6)
+        nmin = max(deg + 2, int(np.ceil(min_frac*nm)))
+        for j in range(F.shape[1]):
+            g = good[:, j]
+            if g.sum() < nmin:
+                continue
+            x = (lams_in[g] - l0)/dl
+            y = T[g, j]
+            p = np.polyfit(x, y, deg)
+            r = y - np.polyval(p, x)
+            s = 1.4826*np.median(np.abs(r - np.median(r)))
+            if s > 0:
+                k = np.abs(r) < clip*s
+                if k.sum() >= nmin:
+                    p = np.polyfit(x[k], y[k], deg)
+            xo = (np.clip(lams_out, lams_in[g].min(), lams_in[g].max()) - l0)/dl
+            out[:, j] = S_out*np.polyval(p, xo)
+        return out.reshape(len(lams_out), ny, nx)
+
+    def lsf_lflat_from_flux(self, rmat, flux, ny, nx, label=''):
+        """
+        LSF and lenslet flat of an interpolated rectmat (unit-sum template rows
+        lensx + lensy*nx + c*nx*ny) from model images made of its own templates:
+        model image c = sum over lenslets of flux[c, lenslet] * template(c, lenslet),
+        i.e. the master at channel c's wavelength as this rectmat describes it, with
+        each lenslet's measured flux (interp_lenslet_flux), not the amplitude of a
+        model fit. Each model image is Horne-extracted (uniform variance) with the
+        whole rectmat: lsf[c] is its cube, the lflat cube is lsf[c, c] (the lenslet's
+        flux plus whatever its neighbours' spots add to its template). Lenslets with
+        no flux at channel c are NaN in lsf[c] and the lflat.
+
+        Model images are made one at a time, so memory is just the LSF,
+        nchan^2 * ny * nx float32.
+
+        Returns lsf (nchan, nchan, ny, nx) float32, lflat cube (nchan, ny, nx).
+        """
+        nl = ny*nx
+        nchan = rmat.shape[0] // nl
+        if flux.shape != (nchan, ny, nx):
+            raise ValueError(f"{label}: flux shape {flux.shape} does not match the "
+                             f"rectmat ({nchan}, {ny}, {nx})")
+        norm = self.horne_norm(rmat)
+        F = flux.reshape(nchan, nl)
+        lsf = np.full((nchan, nchan, ny, nx), np.nan, dtype=np.float32)
+        for c in range(nchan):
+            if c % 50 == 0 or c == nchan-1:
+                self.logger.info(f"{label} LSF and lflat: channel {c+1}/{nchan}")
+            fc = F[c]
+            ok = np.isfinite(fc)
+            if not ok.any():
+                continue
+            im = rmat[c*nl:(c+1)*nl].T @ np.where(ok, fc, 0.0)
+            cube = self.horne_extract(rmat, im, norm).reshape(nchan, nl)
+            cube[:, ~ok] = np.nan
+            lsf[c] = cube.reshape(nchan, ny, nx)
+        idx = np.arange(nchan)
+        lflat = np.array(lsf[idx, idx], dtype=np.float64)
+        return lsf, lflat
+
+    def write_lflat(self, path, cube, lams, scmode, rmat_name, method):
+        """
+        Lenslet flat for one rectmat. Primary HDU: (ny, nx) median over wavelength
+        of the per-channel flat (the format the lflats have always had); 'CUBE':
+        (nlam, ny, nx) flat for each rectmat channel; 'LAMS': channel wavelengths
+        (um). method: how it was made (header LFMETHOD + comments).
+        """
+        cube = np.asarray(cube, dtype=np.float64)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            flat2d = np.nanmedian(cube, axis=0)
+        hdr = pyfits.Header()
+        hdr['IFSMODE'] = scmode
+        hdr['RECTMAT'] = (rmat_name, 'rectmat this lenslet flat is for')
+        hdr['LFMETHOD'] = (method, 'how the flat was made')
+        hdr['COMMENT'] = 'Primary: median over wavelength of CUBE. CUBE: flat per rectmat channel.'
+        hdr['COMMENT'] = {
+            'horne_masters': 'Horne extraction (uniform variance) of the real masters; '
+                             'channel m from master m.',
+            'horne_model': 'Horne extraction (uniform variance) of model images made of '
+                           'the rectmat templates scaled by lenslet fluxes fitted to the '
+                           'masters with the same template family.',
+            'fitted_flux': 'Lenslet fluxes fitted to the masters with the same template '
+                           'family (= least-squares extraction of noiseless model images).',
+        }.get(method, method)
+        hdul = pyfits.HDUList([pyfits.PrimaryHDU(flat2d, hdr),
+                               pyfits.ImageHDU(cube, name='CUBE'),
+                               pyfits.ImageHDU(np.asarray(lams, dtype=np.float64), name='LAMS')])
+        hdul.writeto(path, overwrite=True)
+
+    def write_lsf(self, path, lsf, lams, scmode, rmat_name):
+        """LSF for one rectmat: primary (nlam_in, nlam, ny, nx), lsf[k] = the cube
+        extracted from a monochromatic image at LAMS[k] (the same wavelengths as the
+        rectmat channels); 'LAMS' extension (um)."""
+        hdr = pyfits.Header()
+        hdr['IFSMODE'] = scmode
+        hdr['RECTMAT'] = (rmat_name, 'rectmat this LSF is for')
+        hdr['COMMENT'] = 'lsf[k] = Horne-extracted cube (uniform variance) of a monochromatic'
+        hdr['COMMENT'] = 'image at LAMS[k]; axes (k, channel, lenslet y, lenslet x).'
+        pyfits.HDUList([pyfits.PrimaryHDU(lsf, hdr),
+                        pyfits.ImageHDU(np.asarray(lams, dtype=np.float64), name='LAMS')]
+                       ).writeto(path, overwrite=True)
 
     def _perform(self):
 
@@ -5417,6 +5579,8 @@ class ProcessMonochrom(BasePrimitive):
                     spots = self.find_all_spots(ims_cal,lams,plot_im=False,thresh=70.0,sigma=1.2,medres=True,mfilt=self.mfilt)
                     """
 
+                    #where the traces are in y relative to the trace model (the IFS image moves between scans)
+                    self.medres_yoff = self.measure_medres_yoffset(imnames,lams,mean,self.mfilt)
                     spots = self.find_all_spots_names(imnames,lams,mean,plot_im=False,thresh=70.0,sigma=1.2,medres=True,mfilt=self.mfilt)
                     #follow each spot along its trace model (y moves ~3.6 px/nm in K), so steps
                     #of any size (3.5 nm steps, gaps left by mono_exclude_waves) track the same;
@@ -5614,22 +5778,15 @@ class ProcessMonochrom(BasePrimitive):
                 C2_rmat_interpd = self.gen_C2_rectmat_interpd(None,interp_arr,cut=fluxcut)
                 self.logger.info("making interpolated optimal rectmat")
                 OPT_rmat_interpd = self.gen_QL_rectmat_interpd(None,interp_arr,cut=fluxcut,method='optimal')
-                self.logger.info("making interpolated optimal lsf and lflat")
-                OPT_lsf_interpd,OPT_lflat_interpd = self.make_lsf_lflat_interpd(
-                                                OPT_rmat_interpd,interp_arr,lams_interp,
-                                                self.ny,self.nx,cut=fluxcut,cropsize=csize)
                 self.logger.info("making optimal rectmat")
                 OPT_rmat = self.gen_QL_rectmat(spots,posarr,cut=fluxcut,method='optimal')
-                self.logger.info("making optimal lsf and lflat")
-                #reads each master along the whole trace, so it loads them one at a time
-                OPT_lsf,OPT_lflat = self.make_lsf_lflat(OPT_rmat,imnames,lams,
-                                                self.ny,self.nx,meanim=mean)
+                #the lflats and LSFs of every rectmat are made below, after the A&K ones
 
 
                 #medres_force_ysigma = True (MedRes) sets the interpolated Gaussian templates'
                 #y sigma to their x sigma (crop_interpd_sparse_vals), so the files made from
-                #them (OPT_intp / C2_intp rectmats, shifted or not, and the OPT_intp LSF and
-                #lflat) get a _yforce suffix; OPT, C2 (spot crops) and A&K are unaffected
+                #them (OPT_intp / C2_intp rectmats, shifted or not, and their LSF and
+                #lflats) get a _yforce suffix; OPT, C2 (spot crops) and A&K are unaffected
                 yforce = (scmode.split('-')[0] == 'MedRes'
                           and getattr(self.config.instrument, 'medres_force_ysigma', False) == True)
                 yf = '_yforce' if yforce else ''
@@ -5666,19 +5823,9 @@ class ProcessMonochrom(BasePrimitive):
                 scbasic.save_rectmat(output_dir+'/'+
                                 scmode+'_OPT_rectmat.npz',OPT_rmat,
                                 cube_shape=posarr.shape[:3])
-                pyfits.writeto(output_dir+'/'+
-                                scmode+'_OPT_lsf.fits',OPT_lsf,overwrite=True)
-                pyfits.writeto(output_dir+'/'+
-                                scmode+'_OPT_lflat.fits',OPT_lflat,overwrite=True)
                 scbasic.save_rectmat(output_dir+'/'+
                                 scmode+'_OPT_intp_rectmat'+yf+'.npz',OPT_rmat_interpd,
                                 cube_shape=interp_arr.shape[:3])
-                pyfits.writeto(output_dir+'/'+
-                                scmode+'_OPT_intp_lsf'+yf+'.fits',OPT_lsf_interpd,
-                                overwrite=True)
-                pyfits.writeto(output_dir+'/'+
-                                scmode+'_OPT_intp_lflat'+yf+'.fits',OPT_lflat_interpd,
-                                overwrite=True)
                 scbasic.save_rectmat(output_dir+'/'+
                                 scmode+'_C2_rectmat.npz',C2_rmat,
                                 cube_shape=posarr.shape[:3])
@@ -5702,6 +5849,7 @@ class ProcessMonochrom(BasePrimitive):
                 #CHARIS-style optimal-extraction rectmat from the regional A&K ePSFs
                 #(LowRes and MedRes; same rows/columns and wavelengths as *_OPT_intp_rectmat)
                 ank_rmat_flag = getattr(self.config.instrument, 'ank_rectmat', None)
+                ank_rmat = None
                 if ank_res is not None and (ank_rmat_flag is None or ank_rmat_flag):
                     nsub = int(getattr(self.config.instrument, 'ank_rectmat_nsub', None) or 10)
                     self.logger.info(f"making A&K interpolated rectmat ({nsub} sub-wavelengths per channel)")
@@ -5728,6 +5876,83 @@ class ProcessMonochrom(BasePrimitive):
                         scbasic.save_rectmat(output_dir+'/'+scmode+'_AnK_C2_intp_rectmat_dx'+str(xsh)+
                                              '_dy'+str(ysh)+'.npz', ank_rmat_s.T.tocsr(),
                                              cube_shape=(len(lams_interp), self.ny, self.nx))
+                        del ank_rmat_s
+
+                #---------------- lenslet flats and LSFs for every rectmat ----------------
+                #Lflats: OPT, C2, OPT_intp, C2_intp, AnK_OPT_intp, AnK_C2_intp. LSFs: the
+                #optimal-extraction ones (OPT, OPT_intp, AnK_OPT_intp). The shifted (_dx_dy)
+                #rectmats reuse the unshifted lflats/LSFs: throughput belongs to the
+                #lenslet, not to where its spot lands on the detector.
+                #Every lflat/LSF uses Horne extraction with uniform variance, the
+                #extraction reduce_scales does (see horne_extract).
+                #Lenslet fluxes come from the real masters, fitted with each template
+                #family's own profile (Gaussian, A&K), not from Gaussian fit amplitudes:
+                #a Gaussian fit to a non-Gaussian spot gets the flux wrong by an amount
+                #that changes with the PSF over the field and in wavelength.
+                ny, nx = self.ny, self.nx
+                flux_rmats = {}
+                #Gaussian templates on the master wavelengths: the same smoothed spot
+                #parameters as OPT_intp (interp_gauss_spots), evaluated at lams
+                self.logger.info("making Gaussian rectmat on the master wavelengths (lenslet fluxes)")
+                gauss_m = self.interp_gauss_spots(lams, lams, np.array(fitarr))
+                flux_rmats['gauss'] = self.gen_QL_rectmat_interpd(None, gauss_m, cut=fluxcut,
+                                                                  method='optimal')
+                del gauss_m
+                if ank_rmat is not None:
+                    #monochromatic A&K templates (nsub=1) at the master wavelengths
+                    self.logger.info("making A&K rectmat on the master wavelengths (lenslet fluxes)")
+                    flux_rmats['ank'], _ = self.AnK_rectmat(ank_res, ank_lams, lams, np.array(fitarr),
+                                                            lams, nsub=1, crop_half=ank_crop_half)
+
+                self.logger.info("extracting the masters for the OPT LSF and the lenslet fluxes")
+                OPT_lsf, mflux = self.extract_masters_lflat(imnames, mean, ny, nx,
+                                                            OPT_rmat, flux_rmats)
+                del flux_rmats
+                #non-interpolated OPT and C2: templates are the masters' own spot crops,
+                #so both measure each spot's flux in its box; channel m from master m
+                idx = np.arange(len(lams))
+                OPT_lflat = np.array(OPT_lsf[idx, idx], dtype=np.float64)
+                self.write_lsf(output_dir+'/'+scmode+'_OPT_lsf.fits', OPT_lsf, lams,
+                               scmode, scmode+'_OPT_rectmat.npz')
+                del OPT_lsf
+                self.write_lflat(output_dir+'/'+scmode+'_OPT_lflat.fits', OPT_lflat, lams,
+                                 scmode, scmode+'_OPT_rectmat.npz', 'horne_masters')
+                self.write_lflat(output_dir+'/'+scmode+'_C2_lflat.fits', OPT_lflat, lams,
+                                 scmode, scmode+'_C2_rectmat.npz', 'horne_masters')
+
+                #measured lenslet fluxes on the master wavelengths (diagnostic)
+                for key, tag in (('gauss', 'gauss'), ('ank', 'AnK')):
+                    if key in mflux:
+                        pyfits.HDUList([pyfits.PrimaryHDU(mflux[key]),
+                                        pyfits.ImageHDU(np.asarray(lams, float), name='LAMS')]
+                                       ).writeto(output_dir+'/'+scmode+'_'+tag+'_lensflux.fits',
+                                                 overwrite=True)
+
+                #interpolated rectmats: fluxes carried to lams_interp, then model images
+                #made of each rectmat's own templates. The C2 lflat is the flux itself (the
+                #per-lenslet least squares returns it exactly from a noiseless model image
+                #of its own templates); the OPT lflat is the Horne-extracted value, which
+                #also holds what neighbouring spots add to each template
+                fdeg = int(getattr(self.config.instrument, 'lflat_flux_deg', None) or 3)
+                intp_sets = [('gauss', OPT_rmat_interpd, '_OPT_intp', '_C2_intp', yf)]
+                if ank_rmat is not None:
+                    intp_sets.append(('ank', ank_rmat, '_AnK_OPT_intp', '_AnK_C2_intp', ''))
+                for key, rm, opt_tag, c2_tag, sfx in intp_sets:
+                    self.logger.info(f"making {opt_tag[1:]} and {c2_tag[1:]} lflats and the "
+                                     f"{opt_tag[1:]} LSF")
+                    flux_i = self.interp_lenslet_flux(lams, mflux[key], lams_interp, deg=fdeg)
+                    self.write_lflat(output_dir+'/'+scmode+c2_tag+'_lflat'+sfx+'.fits', flux_i,
+                                     lams_interp, scmode, scmode+c2_tag+'_rectmat'+sfx+'.npz',
+                                     'fitted_flux')
+                    lsf_i, lflat_i = self.lsf_lflat_from_flux(rm, flux_i, ny, nx,
+                                                              label=scmode+opt_tag)
+                    self.write_lsf(output_dir+'/'+scmode+opt_tag+'_lsf'+sfx+'.fits', lsf_i,
+                                   lams_interp, scmode, scmode+opt_tag+'_rectmat'+sfx+'.npz')
+                    del lsf_i
+                    self.write_lflat(output_dir+'/'+scmode+opt_tag+'_lflat'+sfx+'.fits', lflat_i,
+                                     lams_interp, scmode, scmode+opt_tag+'_rectmat'+sfx+'.npz',
+                                     'horne_model')
+                del mflux
 
             log_string = ProcessMonochrom.__module__
             self.logger.info(log_string)

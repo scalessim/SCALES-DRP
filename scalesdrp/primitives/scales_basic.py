@@ -20,6 +20,7 @@ from astropy.wcs import WCS
 import astropy.io.fits as pyfits
 from scipy.optimize import curve_fit
 import os
+import re
 import matplotlib.pyplot as plt
 from scipy.optimize import leastsq
 import time
@@ -3585,82 +3586,15 @@ def ifsmode_from_header(hdr, logger=None, name=""):
         return from_kw
     return derived
 
-############## lenslet flat may change #####################################################
-def load_and_normalize_lenslet_flat(
-    ifsmode,
-    *,
-    clip_sigma=7.0,
-    iterations=3,
-    method='median',
-    logger=None):
+############## lenslet flats ##################################################
+def normalize_flat_slices(flat, uflat=None, *, clip_sigma=7.0, iterations=3,
+                          method='median'):
     """
-    Find <prefix>_cube_flatlens.fits by IFSMODE, ensure it's a 3D cube,
-    load (data, uncert), normalize each slice, and propagate uncertainties.
-    Search order: ./redux/ then pkg calib/.
-    Returns (flat_norm, flat_norm_uncert) or (None, None).
-    logger: Logger for debug messages (e.g. the primitive's self.logger).
-        Defaults to this module's logger.
+    Divide each (ny, nx) slice of a (nlam, ny, nx) lenslet flat by its sigma-clipped
+    median (or mean) over the positive finite lenslets; non-positive / non-finite
+    lenslets become NaN. uflat (same shape or None) is propagated, including the
+    error of the normalization. Returns (flat_norm, flat_norm_uncert or None).
     """
-    logger = logger or logging.getLogger(__name__)
-    norm_ifsmode = (ifsmode or "").strip().upper().replace("_", "-")
-
-    def _try_dir(base_dir):
-        if not os.path.isdir(base_dir):
-            return None, None, None
-        # look for any file ending in _cube_flatlens.fits
-        candidates = [f for f in os.listdir(base_dir)
-                if f.endswith("_cube_flatlens.fits") and os.path.isfile(os.path.join(base_dir, f))]
-        for fname in candidates:
-            path = os.path.join(base_dir, fname)
-            try:
-                with fits.open(path) as hdul:
-                    hdr = hdul[0].header
-                    file_ifs = (hdr.get("IFSMODE") or "").strip().upper().replace("_", "-")
-                    if file_ifs != norm_ifsmode:
-                        continue
-
-                    data = hdul[0].data
-                    if data is None:
-                        logger.debug(f"Skipping {fname}: primary data is None.")
-                        continue
-                    if data.ndim != 3:
-                        logger.debug(f"Skipping {fname}: not a cube (ndim={data.ndim}).")
-                        continue
-
-                    # try to get uncertainty cube with same shape
-                    uncert = None
-                    if "UNCERT" in hdul and hdul["UNCERT"].data is not None:
-                        if hdul["UNCERT"].data.shape == data.shape:
-                            uncert = hdul["UNCERT"].data
-                        else:
-                            logger.debug(f"Skipping UNCERT in {fname}: shape mismatch {hdul['UNCERT'].data.shape} vs {data.shape}.")
-                    elif len(hdul) > 1 and getattr(hdul[1], "data", None) is not None:
-                        if hdul[1].data.shape == data.shape:
-                            uncert = hdul[1].data
-                        else:
-                            logger.debug(f"Skipping ext[1] as UNCERT in {fname}: shape mismatch {hdul[1].data.shape} vs {data.shape}.")
-
-                    return path, data, uncert
-            except Exception as e:
-                print(f"Error reading {fname}: {e}")
-                continue
-        return None, None, None
-
-    # 1) ./redux
-    path_used, flat, uflat = _try_dir(os.path.join(os.getcwd(), "redux"))
-    # 2) pkg calib if not found
-    if flat is None:
-        package = __name__.split('.')[0]
-        filedir = 'calib/'
-        pkg_dir = str(get_resource_path(package, filedir))
-        path_used, flat, uflat = _try_dir(pkg_dir)
-
-    if flat is None:
-        print(f"No lenslet flat cube found for IFSMODE={ifsmode}.")
-        return None, None
-
-    print(f"Loaded lenslet flat cube: {os.path.basename(path_used)}")
-
     flat = np.asarray(flat, dtype=np.float64)
     uflat = None if uflat is None else np.asarray(uflat, dtype=np.float64)
 
@@ -3711,8 +3645,231 @@ def load_and_normalize_lenslet_flat(
                 flat_norm_uncert[k] = np.sqrt(term1 + term2)
                 flat_norm_uncert[k, invalid] = np.nan
 
-    print(f"Normalized lenslet flat cube for IFSMODE={ifsmode}.")
     return flat_norm, flat_norm_uncert
+
+
+############## per-rectmat lenslet flats and LSFs ##############################
+# scales_calib_sa writes, next to each rectmat {stem}_rectmat{sfx}.npz, a lenslet
+# flat {stem}_lflat{sfx}.fits (primary (ny,nx); 'CUBE' (nlam,ny,nx); 'LAMS') and,
+# for the optimal-extraction rectmats, an LSF {stem}_lsf{sfx}.fits (primary
+# (nlam,nlam,ny,nx); 'LAMS'). Shifted rectmats (RmatShift / rectmat_xshift:
+# ..._dx2.00_dy4.00, ..._affine_dx.._dy.., ..._dx..-affine) have none of their own
+# and use the unshifted rectmat's files.
+_RMAT_SHIFT_TAG = re.compile(r'_(?:affine_)?dx[-+]?[\d.]+_dy[-+]?[\d.]+(?:-affine)?')
+
+
+def _norm_ifsmode(s):
+    return (s or "").strip().upper().replace("_", "-")
+
+
+def rectmat_calib_names(rmat_name, kind):
+    """
+    Candidate file names of the `kind` ('lflat' or 'lsf') product for a rectmat,
+    in the order to try: the rectmat's own, then (for a shifted rectmat) the
+    unshifted one's. [] if the name has no '_rectmat'.
+    """
+    base = os.path.basename(str(rmat_name))
+    if base.endswith('.npz'):
+        base = base[:-4]
+    if '_rectmat' not in base:
+        return []
+    names = [base.replace('_rectmat', f'_{kind}', 1) + '.fits']
+    unshifted = _RMAT_SHIFT_TAG.sub('', base)
+    if unshifted != base:
+        names.append(unshifted.replace('_rectmat', f'_{kind}', 1) + '.fits')
+    return names
+
+
+def find_rectmat_calib(rmat_name, kind, ifsmode, search_dirs, nlam=None, logger=None):
+    """
+    Find the `kind` ('lflat' or 'lsf') file for rectmat `rmat_name`: each name from
+    rectmat_calib_names, in each of search_dirs in turn. A file is used only if its
+    IFSMODE matches and (when nlam is given) it has nlam channels.
+    Returns (path, used_unshifted) or (None, False).
+    """
+    logger = logger or logging.getLogger(__name__)
+    names = rectmat_calib_names(rmat_name, kind)
+    want = _norm_ifsmode(ifsmode)
+    for i, name in enumerate(names):
+        for d in search_dirs:
+            if not d:
+                continue
+            path = os.path.join(d, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with fits.open(path, memmap=True) as hdul:
+                    file_ifs = _norm_ifsmode(hdul[0].header.get("IFSMODE"))
+                    if file_ifs and want and file_ifs != want:
+                        logger.warning(f"Skipping {path}: IFSMODE {file_ifs} != {want}.")
+                        continue
+                    if nlam is not None:
+                        if "LAMS" in hdul:
+                            n = hdul["LAMS"].data.size
+                        elif "CUBE" in hdul:
+                            n = hdul["CUBE"].shape[0]
+                        else:
+                            n = hdul[0].shape[0] if hdul[0].header.get("NAXIS", 0) >= 3 else None
+                        if n is not None and n != nlam:
+                            logger.warning(f"Skipping {path}: {n} channels, rectmat has {nlam}.")
+                            continue
+            except Exception as e:
+                logger.warning(f"Skipping {path}: could not read it ({e}).")
+                continue
+            return path, i > 0
+    logger.info(f"No {kind} found for {os.path.basename(str(rmat_name))} "
+                f"(tried {names} in {[d for d in search_dirs if d]}).")
+    return None, False
+
+
+def load_lenslet_flat_for_rectmat(rmat_name, ifsmode, cube_shape, search_dirs,
+                                  *, clip_sigma=7.0, iterations=3, method='median',
+                                  logger=None):
+    """
+    Normalized lenslet flat for the cube extracted with rectmat `rmat_name`
+    (cube_shape = (nlam, ny, nx)). Uses that rectmat's *_lflat file (or the
+    unshifted rectmat's): its 'CUBE' extension, one flat per channel, or its 2D
+    primary if there is no CUBE of the right shape.
+    Returns (flat_norm (nlam,ny,nx), flat_norm_uncert or None, path) or (None, None, None).
+    """
+    logger = logger or logging.getLogger(__name__)
+    nlam, ny, nx = (int(v) for v in cube_shape)
+    path, unshifted = find_rectmat_calib(rmat_name, 'lflat', ifsmode, search_dirs,
+                                         nlam=nlam, logger=logger)
+    flat = None
+    if path is not None:
+        with fits.open(path) as hdul:
+            if "CUBE" in hdul and hdul["CUBE"].data is not None \
+                    and hdul["CUBE"].data.shape == (nlam, ny, nx):
+                flat = np.array(hdul["CUBE"].data, dtype=np.float64)
+            elif hdul[0].data is not None and hdul[0].data.shape == (ny, nx):
+                flat = np.broadcast_to(np.asarray(hdul[0].data, dtype=np.float64),
+                                       (nlam, ny, nx)).copy()
+                logger.warning(f"{os.path.basename(path)} has no {(nlam, ny, nx)} CUBE; "
+                               "using its 2D flat for every channel.")
+            else:
+                logger.warning(f"{os.path.basename(path)} does not match the cube shape "
+                               f"{(nlam, ny, nx)}; not using it.")
+        if flat is not None:
+            logger.info(f"Lenslet flat for {os.path.basename(str(rmat_name))}: {path}"
+                        + (" (unshifted rectmat's flat)" if unshifted else ""))
+            fn, fu = normalize_flat_slices(flat, None, clip_sigma=clip_sigma,
+                                           iterations=iterations, method=method)
+            return fn, fu, path
+
+    logger.warning(f"No usable lenslet flat for {os.path.basename(str(rmat_name))}; "
+                   "skipping the lenslet-flat correction.")
+    return None, None, None
+
+
+_LSF_SUMMARY_CACHE = {}
+
+
+def lsf_fwhm(prof, lam):
+    """
+    FWHM (units of lam) of each column of prof (nc, n): half the column maximum,
+    crossings found by linear interpolation between channels on either side of the
+    peak. NaN where the profile doesn't drop below half on both sides (peak at or
+    next to the band edge) or has no positive maximum. A line narrower than a
+    channel comes out about one channel spacing wide (linear interpolation of a
+    sampled profile cannot give less).
+    """
+    prof = np.nan_to_num(np.asarray(prof, dtype=np.float64), nan=0.0)
+    nc, n = prof.shape
+    cols = np.arange(n)
+    pk = np.argmax(prof, axis=0)
+    half = 0.5 * prof[pk, cols]
+    j = np.arange(nc)[:, None]
+    below = prof < half[None, :]
+    # left: last channel below half before the peak; right: first one after it
+    jl = np.where(below & (j < pk[None, :]), j, -1).max(axis=0)
+    jr = np.where(below & (j > pk[None, :]), j, nc).min(axis=0)
+    ok = (half > 0) & (jl >= 0) & (jr < nc)
+    out = np.full(n, np.nan)
+    if not ok.any():
+        return out
+    c, l, r = cols[ok], jl[ok], jr[ok]
+    h = half[ok]
+    def cross(i0, i1):          # lam where the profile passes h between i0 and i1
+        y0, y1 = prof[i0, c], prof[i1, c]
+        return lam[i0] + (h - y0) / (y1 - y0) * (lam[i1] - lam[i0])
+    out[ok] = cross(r - 1, r) - cross(l, l + 1)
+    return out
+
+
+def lsf_summary(path):
+    """
+    Per-channel summary of an LSF file (primary (nlam, nlam, ny, nx), lsf[k] = cube
+    extracted from a monochromatic image at LAMS[k]): for each k, the median over
+    lenslets of the FWHM in wavelength (nm) of the extracted line (lsf_fwhm, on the
+    channel wavelengths LAMS), and of the fraction of its (positive) signal in
+    channel k. Cached per file and mtime.
+    Returns dict(lams (um), fwhm_nm (nlam,), own (nlam,)).
+    """
+    key = (os.path.abspath(path), os.path.getmtime(path))
+    if key in _LSF_SUMMARY_CACHE:
+        return _LSF_SUMMARY_CACHE[key]
+    with fits.open(path, memmap=True) as hdul:
+        L = hdul[0].data
+        if "LAMS" not in hdul:
+            raise ValueError(f"{os.path.basename(path)} has no LAMS extension")
+        lams = np.array(hdul["LAMS"].data, dtype=np.float64).ravel()
+        nk, nc = L.shape[:2]
+        if lams.size != nc:
+            raise ValueError(f"{os.path.basename(path)}: {lams.size} LAMS for {nc} channels")
+        lam_nm = 1e3 * lams
+        fwhm = np.full(nk, np.nan)
+        own = np.full(nk, np.nan)
+        with np.errstate(invalid='ignore', divide='ignore'), warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            for k in range(nk):
+                lk = np.asarray(L[k], dtype=np.float64).reshape(nc, -1)
+                p = np.clip(np.nan_to_num(lk, nan=0.0), 0.0, None)
+                tot = p.sum(axis=0)
+                ok = (tot > 0) & np.isfinite(lk[k])
+                if not ok.any():
+                    continue
+                fwhm[k] = np.nanmedian(lsf_fwhm(lk[:, ok], lam_nm))
+                own[k] = np.median(lk[k, ok] / tot[ok])
+    out = dict(lams=lams, fwhm_nm=fwhm, own=own)
+    _LSF_SUMMARY_CACHE.clear()          # keep only the latest (files are 40-200+ MB to read)
+    _LSF_SUMMARY_CACHE[key] = out
+    return out
+
+
+def lsf_header_cards(rmat_name, ifsmode, nlam, search_dirs, logger=None):
+    """
+    Header cards recording the LSF of rectmat `rmat_name` (or of the unshifted
+    rectmat): file name, whether it is the unshifted one, the median / min / max
+    over channels of the LSF FWHM (nm), and the median fraction of signal in the
+    channel itself. {} if there is no matching LSF.
+    """
+    logger = logger or logging.getLogger(__name__)
+    path, unshifted = find_rectmat_calib(rmat_name, 'lsf', ifsmode, search_dirs,
+                                         nlam=nlam, logger=logger)
+    if path is None:
+        logger.warning(f"No LSF for {os.path.basename(str(rmat_name))}; "
+                       "not recording one in the L2 header.")
+        return {}
+    try:
+        s = lsf_summary(path)
+    except Exception as e:
+        logger.warning(f"Could not read LSF {path}: {e}")
+        return {}
+    w, o = s['fwhm_nm'], s['own']
+    logger.info(f"LSF for {os.path.basename(str(rmat_name))}: {path}"
+                + (" (unshifted rectmat's LSF)" if unshifted else "")
+                + f"; FWHM {np.nanmedian(w):.2f} nm (median)")
+    def r(v):
+        return float(np.round(v, 4)) if np.isfinite(v) else 'NaN'
+    return {
+        'LSFFILE': (os.path.basename(path), 'LSF of the extraction rectmat'),
+        'LSFUNSH': (bool(unshifted), 'LSF is the unshifted rectmat\'s'),
+        'LSFFWMED': (r(np.nanmedian(w)), '[nm] median LSF FWHM'),
+        'LSFFWMIN': (r(np.nanmin(w)), '[nm] min over channels of LSF FWHM'),
+        'LSFFWMAX': (r(np.nanmax(w)), '[nm] max over channels of LSF FWHM'),
+        'LSFOWN': (r(np.nanmedian(o)), 'median fraction of LSF signal in own chan'),
+    }
 
 ##################### flat correction to the cube ##############################
 def apply_flatlens(

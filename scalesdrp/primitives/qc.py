@@ -199,11 +199,15 @@ RS_OUTFR_WARN = 0.10     # fraction of spots clipped
 RS_GRAD_WARN = 0.10      # px per 1000 px, shift-only model
 RS_SCALE_WARN = 1e-3     # |affine scale - 1|
 RS_ROT_WARN = 0.02       # deg, affine rotation
-RS_SHMAG_WARN = 0.30     # |shift| / lenslet pitch
+RS_SHMAG_WARN = 0.40     # |shift| / lenslet pitch (largest expected carousel shift ~0.32)
+# Hard: a shift of more than half the pitch cannot come from the carousel (<= ~6 px,
+# ~0.32 pitch) and the default search box cannot reach it, so the match is to the wrong
+# lenslet (e.g. a starting guess one pitch off).
+RS_SHMAG_MAX = 0.50
 RS_RESAN_WARN = 2.0      # shifted-model residual / pixel noise
 
 RS_HARD = ['RSMETHOD', 'RSEDGE', 'RSSCAT', 'RSNSPOT', 'RSBKGOK', 'RSWAVDF', 'RSMCLK',
-           'RSNKIND', 'RSIMPRV', 'QCPAR']
+           'RSNKIND', 'RSIMPRV', 'QCPAR', 'RSSHMAG']
 RS_WARN = ['RSDXERR', 'RSPCDIF', 'RSCENDF', 'RSOUTFR', 'RSGRAD', 'RSAFFIN', 'RSSHMAG',
            'RSRESAN']
 
@@ -328,8 +332,11 @@ def rmat_shift_qc(v):
     pitch = v.get('pitch')
     if pitch:
         sm = max(abs(_f(v.get('dx'))) / pitch[0], abs(_f(v.get('dy'))) / pitch[1])
-        vals['RSSHMAG'] = (sm, '|shift| / lenslet pitch')
+        hard('RSSHMAG', sm, not sm <= RS_SHMAG_MAX,
+             f'|shift| / lenslet pitch, max {RS_SHMAG_MAX}')
         soft('RSSHMAG', sm > RS_SHMAG_WARN)
+    else:
+        hard('RSSHMAG', 'N/A', False, f'|shift| / lenslet pitch, max {RS_SHMAG_MAX}', na=True)
     for k in ('RSRESAN', 'RSRESB', 'RSRESA', 'RSWORSE', 'RSNIMPR'):
         if k in rs:
             vals[k] = rs[k]

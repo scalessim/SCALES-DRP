@@ -160,10 +160,15 @@ class SpectralExtractOptimal(BasePrimitive):
             A_opt_err = A_guess_cube_err.reshape(FLUX_SHAPE_3D)
 
 
+            # Lenslet flat and LSF made by scales_calib_sa for this rectmat (or, for a
+            # shifted rectmat, for the unshifted one): output directory, then calib.
+            calib_dirs = [self.config.instrument.output_directory, calib_path]
+            lflat_path = None
             if self.config.instrument.apply_lens_flat == True:
-                
-                norm_flatlens,norm_flatlens_uncert = scbasic.load_and_normalize_lenslet_flat(
-                    ifsmode, logger=self.logger)
+
+                norm_flatlens, norm_flatlens_uncert, lflat_path = \
+                    scbasic.load_lenslet_flat_for_rectmat(
+                        rmat_opt, ifsmode, FLUX_SHAPE_3D, calib_dirs, logger=self.logger)
                 A_opt, A_opt_err = scbasic.apply_flatlens(
                     A_opt,
                     A_opt_err,
@@ -176,6 +181,16 @@ class SpectralExtractOptimal(BasePrimitive):
                 header=self.action.args.ccddata.header)
 
             header_copy = self.action.args.ccddata.header.copy()
+
+            # record the lenslet flat and the LSF (header_copy, which the chi-square
+            # step gets back, is left without them)
+            if lflat_path is not None:
+                self.action.args.ccddata.header['LFLATFIL'] = (
+                    os.path.basename(lflat_path), 'lenslet flat applied')
+            for key, card in scbasic.lsf_header_cards(
+                    rmat_opt, ifsmode, FLUX_SHAPE_3D[0], calib_dirs,
+                    logger=self.logger).items():
+                self.action.args.ccddata.header[key] = card
 
             final_header = scbasic.wcs_header_update(
                 data_cube=A_opt,

@@ -216,8 +216,16 @@ class SpectralExtractChi(BasePrimitive):
 
                 if self.config.instrument.apply_lens_flat == True:
 
-                    norm_flatlens, norm_flatlens_uncert = scbasic.load_and_normalize_lenslet_flat(
-                        ifsmode, logger=self.logger)
+                    # lenslet flat made by scales_calib_sa for the C2 rectmat (or, for
+                    # a shifted rectmat, the unshifted one): output dir, then calib
+                    norm_flatlens, norm_flatlens_uncert, lflat_path = \
+                        scbasic.load_lenslet_flat_for_rectmat(
+                            rmat_chi, ifsmode, FLUX_SHAPE_3D,
+                            [self.config.instrument.output_directory, calib_path],
+                            logger=self.logger)
+                    if lflat_path is not None:
+                        self.action.args.ccddata.header['LFLATFIL'] = (
+                            os.path.basename(lflat_path), 'lenslet flat applied')
                     Amp_chi_square, Amp_chi_square_err = scbasic.apply_flatlens(
                         Amp_chi_square,
                         Amp_chi_square_err,
