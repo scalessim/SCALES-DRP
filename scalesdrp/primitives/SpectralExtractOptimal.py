@@ -168,7 +168,10 @@ class SpectralExtractOptimal(BasePrimitive):
 
                 norm_flatlens, norm_flatlens_uncert, lflat_path = \
                     scbasic.load_lenslet_flat_for_rectmat(
-                        rmat_opt, ifsmode, FLUX_SHAPE_3D, calib_dirs, logger=self.logger)
+                        rmat_opt, ifsmode, FLUX_SHAPE_3D, calib_dirs,
+                        per_channel=bool(getattr(self.config.instrument,
+                                                 'lens_flat_per_channel', False)),
+                        logger=self.logger)
                 A_opt, A_opt_err = scbasic.apply_flatlens(
                     A_opt,
                     A_opt_err,

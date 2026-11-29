@@ -509,6 +509,13 @@ class StartCalibSA(BasePrimitive):
         
         ############# RAMP FITTING ###################################################
         quality_map = None
+        # Gain (e-/DN): the scalar set above, or a map if gain_map_{cam}_{mode} is
+        # set in the config. ramp_fit uses it for the photon noise and returns
+        # slope and uncertainty in DN/s.
+        gain, gain_desc = scbasic.resolve_gain(
+            self.config.instrument, calib_path, obsmode, det_config, gain,
+            logger=self.logger)
+        self.action.args.ccddata.header['HISTORY'] = f'Ramp fit gain: {gain_desc}'
         chisq = None
         sci_im_full_original = self.action.args.ccddata.data
         
@@ -517,10 +524,7 @@ class StartCalibSA(BasePrimitive):
             uncert = scbasic.estimate_uncert_single_read(
                 image_dn=final_slope,
                 readnoise_map_dn=SIG_map_scaled,
-                gain=1.0)
-            
-            final_slope *= gain   # e-/s
-            uncert *= gain        # e-/s
+                gain=gain)        # DN
 
             self.action.args.ccddata.dq = None
             self.action.args.ccddata.chisq = None
@@ -560,10 +564,6 @@ class StartCalibSA(BasePrimitive):
                     group_dq = good_read_mask,
                     gain = gain)
                 
-                final_slope *= gain   # e-/s
-                final_reset *= gain   # e-
-                uncert *= gain        # e-/s
-                
             elif self.config.instrument.apply_sat_mask == False:
                 self.logger.info("+++++++++++ Saturation correction is turned off +++++++++++")
                 self.action.args.ccddata.dq = None
@@ -576,10 +576,6 @@ class StartCalibSA(BasePrimitive):
                     SIG_map_scaled,
                     group_dq = None,
                     gain = gain)
-                
-                final_slope *= gain   # e-/s
-                final_reset *= gain   # e-
-                uncert *= gain        # e-/s
 
             self.action.args.ccddata.header['HISTORY'] =(f'Readnoise map applied using {os.path.basename(readnoise)}')
             self.action.args.ccddata.chisq = chisq

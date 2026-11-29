@@ -564,6 +564,12 @@ class CalibPostProcessSA(BasePrimitive):
                 suffix="_L13")
 
             self.logger.info("Started creating the readnoise map")
+            # rn_method: 'brandt' (default) = Brandt (2025) maximum likelihood over all
+            # read differences of every dark ramp (readnoise_brandt_from_dark_ramps; ramps
+            # read one at a time); 'pair_diff' = the earlier one-CDS-pair-per-file method.
+            rn_method = str(getattr(self.config.instrument, "rn_method", None) or "brandt").strip().lower()
+            if rn_method not in ("brandt", "pair_diff"):
+                raise ValueError(f"rn_method must be 'brandt' or 'pair_diff', got {rn_method!r}")
 
             for group in readnoise_files:
                 camera = group["params"]["camera"]
@@ -584,6 +590,9 @@ class CalibPostProcessSA(BasePrimitive):
                         self.logger.error(msg)
                         raise RuntimeError(msg)
 
+                    if rn_method == "brandt":
+                        continue                    # read one at a time later
+
                     with fits.open(filepath,memmap=False) as hdul:
                         data = np.asarray(hdul[0].data,dtype=np.float32)
                         hdrm = hdul[0].header.copy()
@@ -597,7 +606,8 @@ class CalibPostProcessSA(BasePrimitive):
 
                         rn_data.append(data)
 
-                rn_data = np.stack(rn_data,axis=0)
+                if rn_method == "pair_diff":
+                    rn_data = np.stack(rn_data,axis=0)
 
                 self.logger.info(
                     f"Creating readnoise map from {len(filenames)} "
@@ -628,19 +638,28 @@ class CalibPostProcessSA(BasePrimitive):
                         gain = self.context.gain_img_slow
 
                 rn_output_path = os.path.join(calib_dir,rn_filename)
-                rn, cds_noise, n_good, bad_rn, header = (
-                    rn_create.readnoise_from_cds_dark_exposures(
-                        rn_data,
-                        source_header=hdrm,
-                        gain=1,
-                        read0=1,
-                        read1=2,
-                        subtract_global=self.config.instrument.rn_sub_global,
-                        subtract_amp=self.config.instrument.rn_sub_amp,
-                        subtract_row=self.config.instrument.rn_sub_row,
-                        method="pair_diff",
-                        min_good=self.config.instrument.min_rn_reads,
-                        interpolation_kernel=3))
+                if rn_method == "brandt":
+                    rn, cds_noise, n_good, bad_rn, header = (
+                        rn_create.readnoise_brandt_from_dark_ramps(
+                            paths,
+                            clip_sigma=float(getattr(self.config.instrument, "rn_clip_sigma", None) or 6.0),
+                            skip_diffs=int(getattr(self.config.instrument, "rn_skip_diffs", None) or 0),
+                            interpolation_kernel=3,
+                            logger=self.logger))
+                else:
+                    rn, cds_noise, n_good, bad_rn, header = (
+                        rn_create.readnoise_from_cds_dark_exposures(
+                            rn_data,
+                            source_header=hdrm,
+                            gain=1,
+                            read0=1,
+                            read1=2,
+                            subtract_global=self.config.instrument.rn_sub_global,
+                            subtract_amp=self.config.instrument.rn_sub_amp,
+                            subtract_row=self.config.instrument.rn_sub_row,
+                            method="pair_diff",
+                            min_good=self.config.instrument.min_rn_reads,
+                            interpolation_kernel=3))
 
                 hdul = fits.HDUList([fits.PrimaryHDU(data=rn.astype(np.float32),header=header,),
                     fits.ImageHDU(data=cds_noise.astype(np.float32),name="CDS_NOISE_DN",),

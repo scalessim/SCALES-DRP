@@ -71,6 +71,14 @@ class CalimStack:
             yield self[k]
 
 
+def divide_det_flat(im, flat):
+    """im divided by the normalized detector flat (mono_apply_det_flat), or im
+    unchanged when flat is None. flat can be a block of rows matching im."""
+    if flat is None:
+        return im
+    return np.asarray(im, dtype=np.float32) / flat
+
+
 class MonoBackground:
     """
     Background model for the monochromator masters of one mode, used in place of
@@ -101,7 +109,7 @@ class MonoBackground:
     """
 
     def __init__(self, templates, trace_mask, labels=None, setup_index=None,
-                 logger=None, nsig_lit=3.0, nclip=3):
+                 logger=None, nsig_lit=3.0, nclip=3, flat=None, flat_name=None):
         t = np.asarray(templates, dtype=float)
         self.templates = t[None] if t.ndim == 2 else t
         self.template = self.templates[0]          #the all-master template
@@ -114,6 +122,9 @@ class MonoBackground:
         self.nclip = int(nclip)
         self._fits = {}
         self.table = None
+        #normalized detector flat the masters are divided by (None = no flat)
+        self.flat = flat
+        self.flat_name = flat_name
 
     @staticmethod
     def setup_of(name):
@@ -122,7 +133,7 @@ class MonoBackground:
         return f"{float(h.get('EXPTIME', np.nan)):g}s/{h.get('NREADS', '?')}r"
 
     @staticmethod
-    def median_template(names, rows=128, logger=None):
+    def median_template(names, rows=128, logger=None, flat=None):
         """Per-pixel nanmedian of the masters, read rows rows at a time, so a long
         scan (e.g. 335 MedRes-L masters) is never all in memory. Each master is
         opened only while its rows are read (section read, no memmap): keeping every
@@ -138,6 +149,8 @@ class MonoBackground:
             for k, n in enumerate(names):
                 with pyfits.open(n, memmap=False) as h:
                     chunk[k] = h[0].section[r0:r1]
+            if flat is not None:
+                chunk /= flat[r0:r1]
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', RuntimeWarning)   #all-NaN columns
                 tmpl[r0:r1] = np.nanmedian(chunk, axis=0)
@@ -152,10 +165,10 @@ class MonoBackground:
         return sm > np.percentile(sm, 100.0 * (1.0 - frac))
 
     @classmethod
-    def from_masters(cls, names, trace_frac=0.3, min_group=7, logger=None, **kw):
+    def from_masters(cls, names, trace_frac=0.3, min_group=7, logger=None, flat=None, **kw):
         lg = logger if logger is not None else log
         names = list(names)
-        tmpls, labels = [cls.median_template(names, logger=logger)], ['all']
+        tmpls, labels = [cls.median_template(names, logger=logger, flat=flat)], ['all']
         setups = [cls.setup_of(n) for n in names]
         setup_index = {}
         useful = sorted(set(setups))
@@ -163,7 +176,7 @@ class MonoBackground:
             for s in useful:
                 members = [n for n, ss in zip(names, setups) if ss == s]
                 if len(members) >= min_group:
-                    tmpls.append(cls.median_template(members, logger=logger))
+                    tmpls.append(cls.median_template(members, logger=logger, flat=flat))
                     labels.append(s)
                     setup_index[s] = len(tmpls) - 1
                     lg.info(f"Background template for the {len(members)} {s} masters")
@@ -171,7 +184,8 @@ class MonoBackground:
                     lg.warning(f"Only {len(members)} {s} masters (< {min_group}): they use "
                                "the template of all the masters")
         mask = cls.make_trace_mask(tmpls[0], trace_frac)
-        return cls(tmpls, mask, labels=labels, setup_index=setup_index, logger=logger, **kw)
+        return cls(tmpls, mask, labels=labels, setup_index=setup_index, logger=logger,
+                   flat=flat, **kw)
 
     @staticmethod
     def _key(im):
@@ -240,7 +254,7 @@ class MonoBackground:
         later loads), log a summary and keep the table (written by write)."""
         rows = []
         for n, l in zip(names, lams):
-            im = pyfits.getdata(n, memmap=False)
+            im = divide_det_flat(pyfits.getdata(n, memmap=False), self.flat)
             it = self.setup_index.get(self.setup_of(n), 0) if len(self.templates) > 1 else 0
             s, c, lf, rs = self.fit(im, it)
             self._fits[self._key(im)] = (it, s, c)
@@ -278,6 +292,7 @@ class MonoBackground:
         hdr['TRACEFR'] = (float(self.trace_mask.mean()), 'fraction of pixels in trace mask')
         hdr['NSIGLIT'] = (self.nsig_lit, 'lit-pixel threshold (sigma)')
         hdr['NTMPL'] = (len(self.templates), 'templates: all masters, then per setup')
+        hdr['DETFLAT'] = (self.flat_name or 'none', 'detector flat divided out')
         for i, lab in enumerate(self.labels):
             hdr[f'TMPL{i}'] = lab
         data = self.templates[0] if len(self.templates) == 1 else self.templates
@@ -339,7 +354,7 @@ class ProcessMonochrom(BasePrimitive):
         lams = np.sort(lams)
         ims = []
         for name in names:
-            image = pyfits.getdata(output_dir+'/'+name,memmap=False)
+            image = self.read_master(output_dir+'/'+name)
             if True in np.isnan(image): self.logger.info('nan in image')
             ims.append(image)
         ims = np.array(ims)
@@ -362,7 +377,7 @@ class ProcessMonochrom(BasePrimitive):
         fullnames = []
         mean = np.zeros([2048,2048])
         for name in names:
-            image = pyfits.getdata(output_dir+'/'+name,memmap=False)
+            image = self.read_master(output_dir+'/'+name)
             if True in np.isnan(image): self.logger.info('nan in image')
             mean+=image
             fullnames.append(output_dir+'/'+name)
@@ -746,7 +761,7 @@ class ProcessMonochrom(BasePrimitive):
         for ii in range(len(names)):
             #im_cal = ims_cal[ii]
             fname = names[ii]
-            image = pyfits.getdata(fname,memmap=False)
+            image = self.read_master(fname)
             im_cal_tmp = self.monochrom_bksub_sing(image,meanim)
             if self.config.instrument.apply_destripe==True:
                 im_cal = self.masked_row_destripe(im_cal_tmp)[0]
@@ -1751,7 +1766,7 @@ class ProcessMonochrom(BasePrimitive):
         for imind in range(len(names)):
             self.logger.info('loading image '+str(imind))
             fname = names[imind]
-            image = pyfits.getdata(fname,memmap=False)
+            image = self.read_master(fname)
             im_cal_tmp = self.monochrom_bksub_sing(image,meanim)
             if self.config.instrument.apply_destripe==True:
                 im_cal = self.masked_row_destripe(im_cal_tmp)[0]
@@ -3511,7 +3526,7 @@ class ProcessMonochrom(BasePrimitive):
         for ll in range(len(names)):
             self.logger.info("image "+str(ll)+" of "+str(len(names)))
             fname = names[ll]
-            image = pyfits.getdata(fname,memmap=False)
+            image = self.read_master(fname)
             im_cal_tmp = self.monochrom_bksub_sing(image,meanim)
             if self.config.instrument.apply_destripe==True:
                 im_cal = self.masked_row_destripe(im_cal_tmp)[0]
@@ -3957,6 +3972,7 @@ class ProcessMonochrom(BasePrimitive):
         if max_masters and len(imnames) > max_masters:
             imnames = [imnames[k] for k in
                        np.unique(np.linspace(0, len(imnames) - 1, max_masters).astype(int))]
+        flat = getattr(self, 'det_flat', None)
         with pyfits.open(imnames[0], memmap=True) as h:
             shape = h[0].data.shape
         if block is None:                     #keep each block's stack to ~200 MB
@@ -3967,7 +3983,8 @@ class ProcessMonochrom(BasePrimitive):
             rows = []
             for f in imnames:
                 with pyfits.open(f, memmap=True) as h:
-                    rows.append(np.array(h[0].data[r0:r1], dtype=np.float32))
+                    rows.append(divide_det_flat(np.array(h[0].data[r0:r1], dtype=np.float32),
+                                                None if flat is None else flat[r0:r1]))
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', RuntimeWarning)
                 out[r0:r1] = np.nanmedian(np.array(rows), axis=0)
@@ -5182,10 +5199,90 @@ class ProcessMonochrom(BasePrimitive):
 
         return
 
+    def read_master(self, fname):
+        """One monochromator master as read from its file, divided by the detector
+        flat when mono_apply_det_flat = True (self.det_flat, set per mode in _perform).
+        Every read of the masters goes through here (or MonoBackground, which holds
+        the same flat), so the background template, spot finding, spot fits, rectmats
+        and lenslet flats all see the same flat-fielded masters."""
+        return divide_det_flat(pyfits.getdata(fname, memmap=False),
+                               getattr(self, 'det_flat', None))
+
+    def find_det_flat_file(self, camera, mclock, output_dir, calib_dir):
+        """*_mflatlamp.fits master detector flat with IMTYPE = FLATLAMP and matching
+        CAMERA and MCLOCK, from output_dir (redux) first, then the package calib
+        directory (the same files and matching as the science pipeline's
+        apply_det_flat). None if there is none."""
+        for base in (output_dir, calib_dir):
+            if not os.path.isdir(base):
+                continue
+            for fname in sorted(os.listdir(base)):
+                if not fname.endswith('_mflatlamp.fits'):
+                    continue
+                path = os.path.join(base, fname)
+                try:
+                    hdr = pyfits.getheader(path)
+                except Exception:
+                    continue
+                if (str(hdr.get('IMTYPE', '')).upper() == 'FLATLAMP'
+                        and str(hdr.get('CAMERA', '')).strip() == str(camera).strip()
+                        and str(hdr.get('MCLOCK', '')).strip() == str(mclock).strip()):
+                    return path
+        return None
+
+    def load_mono_det_flat(self, df, scmode, output_dir, calib_dir):
+        """Normalized detector flat for this mode's masters (mono_apply_det_flat), or
+        (None, None) when the option is off or the mode has no masters. The file is
+        mono_det_flat_file if given (a path, or a name in output_dir or the calib
+        directory), else the *_mflatlamp.fits that matches the masters' CAMERA and
+        MCLOCK. The flat is normalized as in the science pipeline
+        (scales_basic.normalize_detector_flat: divided by its sigma-clipped median);
+        pixels where that gives no valid value (non-finite or <= 0 in the flat) are
+        set to 1, i.e. not corrected, so no NaNs enter the masters (the bad pixel
+        map has already dealt with those pixels)."""
+        if not bool(getattr(self.config.instrument, 'mono_apply_det_flat', False) or False):
+            return None, None
+        df2 = df[df['IFSMODE'] == scmode]
+        if len(df2) == 0:
+            return None, None
+        cams = np.unique(df2['CAMERA'].astype(str))
+        clocks = np.unique(df2['MCLOCK'].astype(str))
+        if len(cams) > 1 or len(clocks) > 1:
+            raise ValueError(f"{scmode}: masters have more than one CAMERA/MCLOCK "
+                             f"({list(cams)}, {list(clocks)}); cannot pick one detector flat")
+        fname = getattr(self.config.instrument, 'mono_det_flat_file', None)
+        if fname not in (None, '', 'None'):
+            fname = str(fname).strip().strip("'\"")
+            path = None
+            for cand in (fname, os.path.join(output_dir, fname), os.path.join(calib_dir, fname)):
+                if os.path.isfile(cand):
+                    path = cand
+                    break
+            if path is None:
+                raise FileNotFoundError(f"mono_det_flat_file {fname!r} not found (also looked in "
+                                        f"{output_dir} and {calib_dir})")
+        else:
+            path = self.find_det_flat_file(cams[0], clocks[0], output_dir, calib_dir)
+            if path is None:
+                raise FileNotFoundError(f"mono_apply_det_flat = True, but no *_mflatlamp.fits "
+                                        f"with CAMERA = {cams[0]} and MCLOCK = {clocks[0]} in "
+                                        f"{output_dir} or {calib_dir}")
+        with pyfits.open(path) as h:
+            flat = np.array(h[0].data, dtype=np.float64)
+            unc = np.array(h['UNCERT'].data, dtype=np.float64) if 'UNCERT' in h else np.zeros_like(flat)
+        norm, _ = scbasic.normalize_detector_flat(flat, unc)
+        bad = ~np.isfinite(norm) | (norm <= 0)
+        norm[bad] = 1.0
+        p = np.percentile(norm[~bad], [1, 50, 99])
+        self.logger.info(f"{scmode}: dividing the masters by the detector flat {path} "
+                         f"(normalized: 1/50/99th percentiles {p[0]:.3f}/{p[1]:.3f}/{p[2]:.3f}; "
+                         f"{int(bad.sum())} invalid pixels left uncorrected)")
+        return norm.astype(np.float32), os.path.basename(path)
+
     def load_calim(self,fname,meanim):
         """One background-subtracted (and optionally destriped) master, as in
         find_all_spots_names."""
-        im_cal = self.monochrom_bksub_sing(pyfits.getdata(fname,memmap=False),meanim)
+        im_cal = self.monochrom_bksub_sing(self.read_master(fname),meanim)
         if self.config.instrument.apply_destripe==True:
             im_cal = self.masked_row_destripe(im_cal)[0]
         return im_cal
@@ -5455,6 +5552,8 @@ class ProcessMonochrom(BasePrimitive):
             self.scmode=scmode
             self.logger.info("Parsing files for "+str(self.scmode))
 
+            #optional detector flat (mono_apply_det_flat), divided out of every master as it is read
+            self.det_flat, self.det_flat_name = self.load_mono_det_flat(df, scmode, output_dir, calib_dir)
             imnames, lams, mean = self.get_filenames_and_mean(df,scmode,output_dir)
             #every master of the mode, before the wavelength cuts (dispersion check plot)
             imnames_all, lams_all = np.array(imnames), np.array(lams, dtype=float)
@@ -5490,7 +5589,8 @@ class ProcessMonochrom(BasePrimitive):
                     self.logger.info(f"{scmode}: building the background template "
                                      f"(median of {len(imnames)} masters)")
                     mean = MonoBackground.from_masters(imnames, trace_frac=trace_frac,
-                                                       logger=self.logger)
+                                                       logger=self.logger, flat=self.det_flat,
+                                                       flat_name=self.det_flat_name)
                     mean.fit_all(imnames, lams, scmode)
                     mean.write(output_dir+'/'+scmode+'_bkg_template.fits', scmode)
                 elif bkg_method == 'global_mean':
@@ -5532,11 +5632,12 @@ class ProcessMonochrom(BasePrimitive):
                         hdr['SRCFILE'] = os.path.basename(imnames[k])
                         hdr['BKGMETH'] = bkg_method
                         if isinstance(mean, MonoBackground):
-                            it, s, c = mean.coeffs(pyfits.getdata(imnames[k], memmap=False))
+                            it, s, c = mean.coeffs(self.read_master(imnames[k]))
                             hdr['BKGTMPL'] = (mean.labels[it], 'background template')
                             hdr['BKGSCALE'] = (s, 'template scale')
                             hdr['BKGOFFS'] = (c, 'offset (DN/s)')
                         hdr['DESTRIPE'] = bool(self.config.instrument.apply_destripe)
+                        hdr['DETFLAT'] = (self.det_flat_name or 'none', 'detector flat divided out')
                         out = os.path.basename(imnames[k]).replace('.fits', '_bksub.fits')
                         pyfits.writeto(os.path.join(bdir, out), np.asarray(im_k, dtype=np.float32),
                                        hdr, overwrite=True)

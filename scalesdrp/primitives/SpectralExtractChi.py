@@ -222,6 +222,8 @@ class SpectralExtractChi(BasePrimitive):
                         scbasic.load_lenslet_flat_for_rectmat(
                             rmat_chi, ifsmode, FLUX_SHAPE_3D,
                             [self.config.instrument.output_directory, calib_path],
+                            per_channel=bool(getattr(self.config.instrument,
+                                                     'lens_flat_per_channel', False)),
                             logger=self.logger)
                     if lflat_path is not None:
                         self.action.args.ccddata.header['LFLATFIL'] = (

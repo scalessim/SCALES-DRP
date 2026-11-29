@@ -528,6 +528,229 @@ def readnoise_from_cds_dark_exposures(
     return rn_e, cds_noise_dn, n_good, bad_rn, hdr
 
 
+############ Brandt (2025) dark-ramp maximum likelihood #######################
+#
+# Brandt, "Computing the Electronic Gain for Detectors Read Out Up-The-Ramp"
+# (arXiv:2512.09131, PASP in press); code RomanSpaceTelescope/SOCReferenceFileCode,
+# CalcGain/fit_gain.py (fit_gain_linearity) and fitramp_cython.py (fit_ramps, logsum).
+# Per pixel, over all its dark ramps:
+#   1. sig_rn = median over ramps of std(read differences / sqrt(2), ddof=1)
+#   2. use read differences with |d| < clip_sigma * sig_rn (fit_gain.py: 6)
+#   3. read noise = argmax over sigma of
+#        logL = sum over ramps [ -chisq/2 - 0.5 log det C + log(sigma_rate) ]
+#      with fitramp's covariance for read times 1..N (no pedestal; adjacent
+#      differences correlated), gain 1 and the count rate marginalised per ramp.
+# Brandt maximises with parabolas through three points; here logL is evaluated
+# on a per-pixel grid in log(sigma) around sig_rn and the parabola is fitted
+# through the maximum and its neighbours, which finds the same maximum.
+# Ramps are read one at a time, so memory is set by one ramp, not the stack.
+
+BRANDT_GRID = np.arange(-4, 5) * 0.05          # log(sigma / sig_rn) trial values
+
+
+def _brandt_covar_terms(n_reads):
+    """fitramp.Covar(arange(n_reads) + 1) terms: single-read resultants, unit spacing."""
+    import scalesdrp.primitives.fitramp as fitramp
+    C = fitramp.Covar(np.arange(n_reads) + 1.0)
+    return C.alpha_phnoise, C.beta_phnoise, C.alpha_readnoise, C.beta_readnoise
+
+
+def _brandt_fit_ramps(diffs, d2u, aph, bph, arn, brn, sig, cguess):
+    """Port of fitramp_cython.fit_ramps, vectorised over columns.
+
+    diffs, d2u: (n, m) read differences and use-mask; sig, cguess: (m,).
+    Returns logdetC, chisq, uncert, each (m,). Masked differences keep their
+    diagonal covariance term and lose the off-diagonal ones, as in the original.
+    """
+    n, m = diffs.shape
+    d2u = d2u.astype(float)
+    scale = cguess * aph[0] + sig ** 2 * arn[0]
+    logscale = np.log(scale)
+    iscale = 1.0 / scale
+    ctr = iscale * cguess
+    rnvar = iscale * sig ** 2
+    alpha = ctr[None] * aph[:, None] + rnvar[None] * arn[:, None]
+    d = diffs * d2u
+    beta = d2u[:-1] * d2u[1:] * (ctr[None] * bph[:, None] + rnvar[None] * brn[:, None])
+    phi = np.ones((n + 1, m))
+    Phi = np.zeros((n, m))
+    phi[n - 1] = alpha[n - 1]
+    sgn = 2 * ((n - 1) % 2) - 1
+    for i in range(n - 2, -1, -1):
+        phi[i] = alpha[i] * phi[i + 1] - beta[i] ** 2 * phi[i + 2]
+        Phi[i] = beta[i] * (Phi[i + 1] + sgn * phi[i + 2])
+        sgn *= -1
+    theta1 = alpha[0]
+    Theta1 = -beta[0] + theta1
+    ThetaD1 = -d[0]
+    ThetaD = beta[0] * ThetaD1 + d[1] * theta1
+    A = d[0] * phi[1] * d[0]
+    dC = -(-phi[1] + Phi[0]) * d2u[0]
+    B = d[0] * dC
+    Cs = dC.copy()
+    A = A + d[1] * phi[2] * (2 * beta[0] * ThetaD1 + d[1] * theta1)
+    dC = (phi[2] * Theta1 + theta1 * Phi[1]) * d2u[1]
+    B = B + d[1] * dC
+    Cs = Cs + dC
+    th_m2, th_m1, Th_m1 = np.ones(m), theta1, Theta1
+    sgn = -1
+    for i in range(2, n):
+        th = alpha[i - 1] * th_m1 - beta[i - 2] ** 2 * th_m2
+        th_m2, th_m1 = th_m1, th
+        Th = Th_m1 * beta[i - 1] + sgn * th
+        Th_m1 = Th
+        A = A + d[i] * phi[i + 1] * (2 * sgn * beta[i - 1] * ThetaD + d[i] * th)
+        dC = sgn * (phi[i + 1] * Th + th * Phi[i]) * d2u[i]
+        B = B + d[i] * dC
+        Cs = Cs + dC
+        ThetaD = beta[i - 1] * ThetaD + sgn * d[i] * th
+        sgn = -sgn
+    theta_n = alpha[n - 1] * th_m1 - beta[n - 2] ** 2 * th_m2
+    iT = 1.0 / theta_n
+    A = A * iT * iscale
+    B = B * iT * iscale
+    Cs = Cs * iT * iscale
+    with np.errstate(invalid='ignore', divide='ignore'):
+        chisq = A - B ** 2 / Cs
+        uncert = np.sqrt(1.0 / Cs)
+        logdetC = -np.log(iT) + n * logscale
+    return logdetC, chisq, uncert
+
+
+def _brandt_parabola_max(logL, grid):
+    """Maximum over the grid (axis 0) by a parabola through the maximum and its
+    neighbours. Returns best offset and a flag where the maximum is on the grid edge."""
+    K = len(grid)
+    k = np.argmax(logL, axis=0)
+    edge = (k == 0) | (k == K - 1)
+    kc = np.clip(k, 1, K - 2)
+    take = lambda j: np.take_along_axis(logL, j[None], 0)[0]
+    l0, l1, l2 = take(kc - 1), take(kc), take(kc + 1)
+    den = l0 - 2 * l1 + l2
+    with np.errstate(invalid='ignore', divide='ignore'):
+        off = np.where(den < 0, 0.5 * (l0 - l2) / np.where(den < 0, den, -1.0), 0.0)
+    best = grid[kc] + np.clip(off, -1, 1) * (grid[1] - grid[0])
+    return np.where(edge, grid[k], best), edge
+
+
+def _brandt_read_ramp(path, ext=0, skip_diffs=0):
+    """Read differences (n_diff, ny, nx) of one dark ramp, float64, first
+    skip_diffs differences dropped (e.g. for a reset anomaly)."""
+    with fits.open(path, memmap=False) as hdul:
+        data = np.asarray(hdul[ext].data, dtype=np.float64)
+        hdr = hdul[ext].header.copy()
+    if data.ndim != 3 or data.shape[0] < 3 + skip_diffs:
+        raise ValueError(f'{path}: need a 3-D ramp with >= {3 + skip_diffs} reads, got {data.shape}')
+    d = np.diff(data, axis=0)[skip_diffs:]
+    return d, hdr
+
+
+def readnoise_brandt_from_dark_ramps(paths, *, ext=0, clip_sigma=6.0, skip_diffs=0,
+                                     min_diffs=3, interpolation_kernel=3,
+                                     interpolation_iterations=8, logger=None):
+    """
+    Per-pixel read noise (DN per read) from dark ramps with Brandt's (2025)
+    maximum-likelihood method (see the block comment above).
+
+    paths: dark ramp files (e.g. the _L13 products, already reference-pixel /
+        1/f corrected), all with the same number of reads. Each is read twice
+        (initial estimate, then likelihood), one at a time.
+    clip_sigma: read differences with |d| >= clip_sigma * initial estimate are
+        not used (fit_gain.py uses 6; the paper text says 5).
+    skip_diffs: leading read differences of each ramp to drop.
+    min_diffs: pixels with fewer usable differences in a ramp contribute
+        nothing from that ramp.
+
+    Returns rn_dn, cds_noise_dn, n_good, bad_rn, hdr like
+    readnoise_from_cds_dark_exposures, with rn in DN (BUNIT 'DN'). n_good is
+    the number of differences used per pixel; bad_rn flags interpolated pixels
+    and pixels whose maximum lies on the edge of the trial grid (those keep the
+    edge value).
+    """
+    paths = list(paths)
+    if len(paths) < 2:
+        raise ValueError('readnoise_brandt_from_dark_ramps needs at least 2 dark ramps.')
+    log = logger.info if logger is not None else (lambda *a, **k: None)
+
+    # pass 1: initial estimate
+    stds, n_reads, src_hdr = [], None, None
+    for k, p in enumerate(paths):
+        d, hdr = _brandt_read_ramp(p, ext, skip_diffs)
+        if n_reads is None:
+            n_reads, src_hdr = d.shape[0] + 1, hdr
+        elif d.shape[0] + 1 != n_reads:
+            raise ValueError(f'{p}: {d.shape[0] + 1} reads, expected {n_reads} (all ramps must match).')
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            stds.append(np.nanstd(d / np.sqrt(2.0), axis=0, ddof=1).astype(np.float32))
+        log(f'Brandt read noise: initial estimate {k + 1}/{len(paths)}')
+        del d
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        sig_rn = np.nanmedian(np.array(stds), axis=0).astype(np.float64)
+    del stds
+    ok_pix = np.isfinite(sig_rn) & (sig_rn > 0)
+
+    # pass 2: likelihood on the trial grid, summed over ramps
+    aph, bph, arn, brn = _brandt_covar_terms(n_reads)
+    grid = BRANDT_GRID
+    ny, nx = sig_rn.shape
+    logL = np.zeros((len(grid), ny, nx))
+    nused = np.zeros((ny, nx), dtype=np.int32)
+    for k, p in enumerate(paths):
+        d, _ = _brandt_read_ramp(p, ext, skip_diffs)
+        for i in range(ny):
+            cols = np.flatnonzero(ok_pix[i])
+            if not len(cols):
+                continue
+            dr = d[:, i, cols]
+            s0 = sig_rn[i, cols]
+            fin = np.isfinite(dr)
+            dr = np.where(fin, dr, 0.0)
+            u = (fin & (np.abs(dr) < clip_sigma * s0[None])).astype(np.uint8)
+            nu = u.sum(axis=0).astype(np.int32)
+            use = nu >= min_diffs
+            nused[i, cols] += np.where(use, nu, 0)
+            c = np.sum(dr * u, axis=0) / np.maximum(nu, 1)
+            c = c * (c > 0)
+            for g, off in enumerate(grid):
+                ld, chi, unc = _brandt_fit_ramps(dr, u, aph, bph, arn, brn, s0 * np.exp(off), c)
+                v = -chi / 2 - 0.5 * ld + np.log(unc)
+                logL[g, i, cols] += np.where(use & np.isfinite(v), v, 0.0)
+        log(f'Brandt read noise: likelihood {k + 1}/{len(paths)}')
+        del d
+
+    best, edge = _brandt_parabola_max(logL, grid)
+    raw_rn = sig_rn * np.exp(best)
+    bad = ~ok_pix | ~np.isfinite(raw_rn) | (raw_rn <= 0) | (nused < min_diffs)
+    rn_dn, bad_rn = interpolate_bad_readnoise(raw_rn, bad, kernel_size=interpolation_kernel,
+                                              max_iterations=interpolation_iterations)
+    bad_rn = bad_rn | (edge & ok_pix)
+    cds_noise_dn = rn_dn * np.sqrt(2.0)
+
+    hdr = src_hdr.copy() if src_hdr is not None else fits.Header()
+    for key in list(hdr):
+        if key in ('SIMPLE', 'BITPIX', 'NAXIS', 'EXTEND', 'PCOUNT', 'GCOUNT') or (key.startswith('NAXIS') and key[5:].isdigit()):
+            del hdr[key]
+    hdr['CALTYPE'] = ('READNOISE', 'Calibration product')
+    hdr['BUNIT'] = ('DN', 'Single-read RMS noise unit')
+    hdr['RNMETHOD'] = ('brandt_ml', 'Brandt 2025 dark-ramp maximum likelihood')
+    hdr['RNREF'] = ('arXiv:2512.09131', 'SOCReferenceFileCode CalcGain/fit_gain.py')
+    hdr['NFILES'] = (len(paths), 'Input dark ramps')
+    hdr['NREADS'] = (int(n_reads + skip_diffs), 'Reads per ramp')
+    hdr['SKIPDIFF'] = (int(skip_diffs), 'Leading read differences dropped')
+    hdr['CLIPSIG'] = (float(clip_sigma), 'Difference clip, x initial estimate')
+    hdr['MINDIFF'] = (int(min_diffs), 'Minimum usable differences per ramp')
+    hdr['FILLRN'] = (float(np.median(rn_dn[~bad_rn])) if (~bad_rn).any() else np.nan, 'Median valid RN (DN)')
+    hdr['NEDGE'] = (int(np.count_nonzero(edge & ok_pix)), 'Maximum on trial-grid edge')
+    hdr['NBADRN'] = (int(np.count_nonzero(bad_rn)), 'Interpolated or edge pixels')
+    hdr['RNINTERP'] = ('LOCALMED', 'Bad RN pixel interpolation')
+    hdr['RNKERN'] = (int(interpolation_kernel), 'Local interpolation kernel width')
+    hdr.add_history('Read noise: Brandt (2025) maximum likelihood over all read differences.')
+    hdr.add_history('BAD_RN=1: interpolated pixels, or maximum on the trial-grid edge.')
+    return rn_dn, cds_noise_dn, nused, bad_rn, hdr
+
+
 ############plotting###########################################################
 
 def plot_readnoise_diagnostics(
