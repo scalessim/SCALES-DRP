@@ -2711,6 +2711,9 @@ def ramp_fit(
     jump_count = np.zeros((H, W), dtype=np.int32)
     jump_reverted = np.zeros((H, W), dtype=bool)
     ols_mask = np.zeros((H, W), dtype=bool)
+    # Degrees of freedom of the returned chi-square: usable differences - 1
+    # for the fitramp fit (validated on darks, RF-05), valid reads - 2 for OLS.
+    dof_map = np.zeros((H, W), dtype=np.int16)
 
     for i in range(H):
 
@@ -2782,6 +2785,7 @@ def ramp_fit(
             jump_reverted[i] = emptied
         jump_count[i] = (m_row & ~m_row2).sum(axis=0)
         usable_final = m_row2.sum(axis=0)
+        dof_map[i] = usable_final - 1
 
         # Re-seed pixels with flagged jumps from the remaining differences,
         # so the jump does not inflate the count rate that sets the photon
@@ -2852,6 +2856,7 @@ def ramp_fit(
             row_ped[need] = resetval[need]
             row_chisq[need] = ols_chi[need]
             ols_mask[i] = need
+            dof_map[i, need] = ols_valid.sum(axis=0)[need] - 2
 
         # ------------------------------------------------------------
         # Save row
@@ -2887,7 +2892,10 @@ def ramp_fit(
         jump_count=jump_count,          # jump-flagged differences per pixel
         jump_reverted=jump_reverted,    # every difference flagged: unmasked ramp kept
         n_exceptions=dict(n_exc),       # rows whose fitramp call raised, per step
-        gain_median=float(np.median(gain_map)))
+        gain_median=float(np.median(gain_map)),
+        dof=dof_map,                    # chi-square degrees of freedom per pixel
+        n_reads=int(N),
+        n_satmask_ignored=int(n_fallback))  # saturation mask ignored (no diffs left)
     if any(n_exc.values()):
         warnings.warn(f"ramp_fit: fitramp raised in {n_exc} rows; those pixels used "
                       f"the OLS fallback", RuntimeWarning)
@@ -3783,6 +3791,21 @@ def _parse_sky_coord(coord_val: [str, float], is_ra: bool = False) -> float:
         raise ValueError(f"Could not parse coordinate string '{coord_val}'. Error: {e}")
 
 
+# Wavelength range [um] of each IFS mode for the L2 WCS. Modes not listed fall back
+# to the WAVSTART/WAVEND header keys (flagged by the cube QC, CQWCS).
+SCALES_WAVE_CONFIG_UM = {
+    "LowRes-K": {"start": 1.95,  "end": 2.45},
+    "LowRes-L":   {"start": 2.91157407, "end": 4.13842593},
+    "LowRes-M":   {"start": 4.5,  "end": 5.2},
+    "LowRes-SED":   {"start": 2.0,  "end": 5.0},
+    "LowRes-KL": {"start": 2.0,  "end": 3.7},
+    "LowRes-PAH": {"start": 3.1,  "end": 3.5},
+    "MedRes-K":   {"start": 2.02,  "end": 2.38},
+    "MedRes-L":   {"start": 2.9,  "end": 4.15},
+    "MedRes-M":   {"start": 4.5,  "end": 5.2},
+}
+
+
 def create_scales_wcs(
     cube_shape: tuple,
     header: fits.Header,
@@ -3823,17 +3846,8 @@ def create_scales_wcs(
 
     default_center_yx = (54, 54)
 
-    wave_config_um = {
-        "LowRes-K": {"start": 1.95,  "end": 2.45},
-        "LowRes-L":   {"start": 2.91157407, "end": 4.13842593},
-        "LowRes-M":   {"start": 4.5,  "end": 5.2},
-        "LowRes-SED":   {"start": 2.0,  "end": 5.0},
-        "LowRes-KL": {"start": 2.0,  "end": 3.7},
-        "LowRes-PAH": {"start": 3.1,  "end": 3.5},
-        "MedRes-K":   {"start": 2.02,  "end": 2.38},
-        "MedRes-L":   {"start": 2.9,  "end": 4.15},
-        "MedRes-M":   {"start": 4.5,  "end": 5.2},
-    }
+    # module-level table (also used by the cube QC, CQWCS)
+    wave_config_um = SCALES_WAVE_CONFIG_UM
 
     n_wave, ny, nx = cube_shape
 

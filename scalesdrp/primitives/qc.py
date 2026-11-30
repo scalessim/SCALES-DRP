@@ -402,3 +402,503 @@ def update_qc_file(path, cards, images=None, ifsmode=None):
         hdus.append(pyfits.ImageHDU(np.asarray(arr, np.float32), name=name.upper()))
     pyfits.HDUList(hdus).writeto(path, overwrite=True)
     return path
+
+
+# =====================================================================================
+# Shared: combined flag cards for a product
+# =====================================================================================
+
+def _flag_cards(prefix, hard_keys, warn_keys, fail, warn):
+    """QCFLAG etc. for one product, plus prefixed copies ({prefix}FLAG, {prefix}BITS,
+    {prefix}WBITS) and bit-name cards {prefix}B{n} / {prefix}W{n}.
+
+    The prefixed cards survive when a later step (e.g. the cube) writes its own
+    QCFLAG/QCBITS on a header that inherited them.
+    """
+    fbits = sum(1 << i for i, k in enumerate(hard_keys) if fail.get(k))
+    wbits = sum(1 << i for i, k in enumerate(warn_keys) if warn.get(k))
+    failed = [k for k in hard_keys if fail.get(k)]
+    warned = [k for k in warn_keys if warn.get(k)]
+    flag = 'BAD' if fbits else 'GOOD'
+    cards = {
+        'QCFLAG': (flag, 'Overall QC: BAD if any hard check failed'),
+        'QCVER': (QC_VERSION, 'QC scheme version'),
+        'QCBITS': (int(fbits), f'Failed hard checks (bit n = {prefix}Bn)'),
+        'QCWBITS': (int(wbits), f'Raised warnings (bit n = {prefix}Wn)'),
+        'QCNWARN': (len(warned), 'Number of warnings'),
+        f'{prefix}FLAG': (flag, f'{prefix} QC flag'),
+        f'{prefix}BITS': (int(fbits), f'{prefix} failed hard checks'),
+        f'{prefix}WBITS': (int(wbits), f'{prefix} raised warnings'),
+        f'{prefix}NNA': (len([k for k in hard_keys if k not in fail]),
+                         'Hard checks not applicable'),
+    }
+    for i, k in enumerate(hard_keys):
+        cards[f'{prefix}B{i}'] = (k, 'Hard check for bit %d' % i)
+    for i, k in enumerate(warn_keys):
+        cards[f'{prefix}W{i}'] = (k, 'Warning for bit %d' % i)
+    return cards, failed, warned
+
+
+class _Checks:
+    """Collects values, hard-check failures and warnings.
+
+    hard(): a missing (non-finite) value fails; na=True skips the check.
+    """
+
+    def __init__(self):
+        self.vals, self.fail, self.warn = {}, {}, {}
+
+    def value(self, key, value, comment):
+        self.vals[key] = (value, comment)
+
+    def hard(self, key, value, bad, comment, na=False):
+        self.vals[key] = ('N/A' if na else value, comment)
+        if not na:
+            v = _f(value) if not isinstance(value, (bool, np.bool_, str)) else 0.0
+            self.fail[key] = bool(bad) or not np.isfinite(v)
+
+    def soft(self, key, value, bad, comment, na=False):
+        self.vals[key] = ('N/A' if na else value, comment)
+        if not na:
+            self.warn[key] = bool(bad)
+
+
+# =====================================================================================
+# D. Ramp fitting (L1)
+# =====================================================================================
+
+# Thresholds (QC_indicators_proposal.md, section D). ⚑ = starting values to tune.
+RQ_NANFR_MAX = 0.01      # non-finite fraction of the final slope (hard)
+RQ_SATE_MAX = 0.01       # fraction with < 2 usable reads (hard)
+RQ_CHI2_MAX = 3.0        # median reduced ramp chi^2 (hard)
+RQ_CHI2P99_WARN = 10.0   # 99th percentile reduced ramp chi^2
+RQ_SATFR_WARN = 0.05     # DQ SATURATED fraction
+RQ_NBRFR_WARN = 0.05     # DQ SAT_NEIGHBOR fraction
+RQ_BADSAT_WARN = 0.01    # DQ INVALID_SAT_MAP fraction
+RQ_MSKIGN_WARN = 0.001   # saturation mask ignored (no differences left)
+RQ_JUMPF_WARN = 0.01     # jump-flagged fraction of read differences
+RQ_OLSFR_WARN = 0.01     # OLS-fallback fraction
+RQ_BPMFR_WARN = 0.02     # BPM fraction
+RQ_BORDER = 4            # reference-pixel border excluded from all fractions
+
+RQ_HARD = ['RQNREAD', 'RQNANFR', 'RQSATE', 'RQCHI2']
+RQ_WARN = ['RQCHI2P9', 'RQSATFR', 'RQNBRFR', 'RQBADSAT', 'RQMSKIGN', 'RQJUMPF',
+           'RQOLSFR', 'RQBPMFR', 'RQEXC']
+
+# saturation_correct.RAMP_DQ bits
+_DQ_BPM, _DQ_SAT, _DQ_NBR, _DQ_BADSAT = 1, 2, 4, 8
+
+
+def _active(shape, border=RQ_BORDER):
+    m = np.zeros(shape, bool)
+    m[border:shape[0] - border, border:shape[1] - border] = True
+    return m
+
+
+def ramp_qc(slope, *, n_reads, chisq=None, info=None, dq=None, n_good_reads=None,
+            pedestal=None, sat_applied=False, bpm_applied=False, lin_applied=None,
+            bpm=None):
+    """QC cards for one L1 ramp fit (section D of QC_indicators_proposal.md).
+
+    slope : final L1 slope image (after BPM correction), DN/s
+    n_reads : number of reads in the ramp (1 for a single-read frame)
+    chisq : raw ramp chi^2 from ramp_fit (None for single reads)
+    info : scales_basic.RAMP_FIT_LAST_INFO from the same ramp_fit call (dof,
+           jump_count, ols_mask, n_exceptions, n_satmask_ignored)
+    dq : L1 DQ map (saturation_correct bits) or None if the saturation mask was off
+    n_good_reads : per-pixel reads kept by the saturation mask (good_read_mask.sum(0))
+    pedestal : ramp_fit pedestal [DN], for RQPEDMED
+    sat_applied, bpm_applied, lin_applied : whether each step ran (None = unknown)
+    bpm : bad-pixel mask (bool) when dq is None, for RQBPMFR
+
+    Returns (cards, failed, warned).
+    """
+    c = _Checks()
+    slope = np.asarray(slope)
+    act = _active(slope.shape)
+    npix = int(act.sum())
+    single = n_reads is None or int(n_reads) < 2
+    na_ramp = single
+
+    c.hard('RQNREAD', int(n_reads) if n_reads is not None else 'N/A',
+           single, 'Reads in the ramp, min 2')
+    nanfr = float(np.mean(~np.isfinite(slope[act])))
+    c.hard('RQNANFR', nanfr, nanfr > RQ_NANFR_MAX,
+           f'Non-finite L1 pixel fraction, max {RQ_NANFR_MAX}')
+
+    # < 2 usable reads: saturated too early for a slope
+    na_sat = na_ramp or not sat_applied or n_good_reads is None
+    sate = np.nan if na_sat else float(np.mean(np.asarray(n_good_reads)[act] < 2))
+    c.hard('RQSATE', sate, sate > RQ_SATE_MAX,
+           f'Frac. with < 2 usable reads, max {RQ_SATE_MAX}', na=na_sat)
+
+    # reduced ramp chi^2
+    info = info or {}
+    dof = info.get('dof')
+    if not na_ramp and chisq is not None and dof is not None:
+        d = np.asarray(dof, float)
+        x = np.asarray(chisq, float)
+        ok = act & (d > 0) & np.isfinite(x)
+        rc = x[ok] / d[ok]
+        chi2 = float(np.median(rc)) if rc.size else np.nan
+        chi2p = float(np.percentile(rc, 99)) if rc.size else np.nan
+        na_chi = False
+    else:
+        chi2 = chi2p = np.nan
+        na_chi = True
+    c.hard('RQCHI2', chi2, chi2 > RQ_CHI2_MAX,
+           f'Median reduced ramp chi2, max {RQ_CHI2_MAX}', na=na_chi)
+    c.soft('RQCHI2P9', chi2p, chi2p > RQ_CHI2P99_WARN,
+           f'99th pct reduced ramp chi2, warn > {RQ_CHI2P99_WARN:g}', na=na_chi)
+
+    if n_good_reads is not None and not na_ramp:
+        c.value('RQRDMED', float(np.median(np.asarray(n_good_reads)[act])),
+                'Median usable reads per pixel')
+
+    # DQ fractions
+    if dq is not None and not na_ramp:
+        q = np.asarray(dq).astype(np.uint32)[act]
+        for key, bit, lim, txt in (('RQSATFR', _DQ_SAT, RQ_SATFR_WARN, 'DQ SATURATED'),
+                                   ('RQNBRFR', _DQ_NBR, RQ_NBRFR_WARN, 'DQ SAT_NEIGHBOR'),
+                                   ('RQBADSAT', _DQ_BADSAT, RQ_BADSAT_WARN, 'DQ INVALID_SAT_MAP')):
+            fr = float(np.mean((q & bit) != 0))
+            c.soft(key, fr, fr > lim, f'{txt} fraction, warn > {lim:g}')
+        bpmfr = float(np.mean((q & _DQ_BPM) != 0))
+    else:
+        for key in ('RQSATFR', 'RQNBRFR', 'RQBADSAT'):
+            c.soft(key, None, False, 'DQ fraction (saturation mask off)', na=True)
+        bpmfr = float(np.mean(np.asarray(bpm, bool)[act])) if bpm is not None else np.nan
+    c.soft('RQBPMFR', bpmfr, bpmfr > RQ_BPMFR_WARN,
+           f'BPM fraction, warn > {RQ_BPMFR_WARN:g}', na=not np.isfinite(bpmfr))
+
+    # ramp_fit diagnostics
+    if not na_ramp and info:
+        ign = info.get('n_satmask_ignored')
+        fr = ign / slope.size if ign is not None else np.nan
+        c.soft('RQMSKIGN', fr, fr > RQ_MSKIGN_WARN,
+               f'Sat. mask ignored (no diffs left), warn > {RQ_MSKIGN_WARN:g}')
+        jc = info.get('jump_count')
+        jf = (float(np.asarray(jc)[act].sum()) / (npix * (int(n_reads) - 1))
+              if jc is not None else np.nan)
+        c.soft('RQJUMPF', jf, jf > RQ_JUMPF_WARN,
+               f'Jump-flagged frac. of read diffs, warn > {RQ_JUMPF_WARN:g}')
+        om = info.get('ols_mask')
+        of = float(np.mean(np.asarray(om)[act])) if om is not None else np.nan
+        c.soft('RQOLSFR', of, of > RQ_OLSFR_WARN,
+               f'OLS-fallback pixel fraction, warn > {RQ_OLSFR_WARN:g}')
+        nexc = sum((info.get('n_exceptions') or {}).values())
+        c.soft('RQEXC', int(nexc), nexc > 0, 'fitramp calls that raised (rows)')
+        if info.get('gain_median') is not None:
+            c.value('RQGAIN', float(info['gain_median']), 'Median gain used [e-/DN]')
+    else:
+        for key in ('RQMSKIGN', 'RQJUMPF', 'RQOLSFR', 'RQEXC'):
+            c.soft(key, None, False, 'ramp_fit diagnostic', na=True)
+
+    if pedestal is not None and not na_ramp:
+        p = np.asarray(pedestal, float)[act]
+        c.value('RQPEDMED', float(np.nanmedian(p)) if np.isfinite(p).any() else np.nan,
+                'Median ramp pedestal [DN]')
+
+    for key, v, txt in (('RQSATAPP', sat_applied, 'Saturation mask applied'),
+                        ('RQBPMAPP', bpm_applied, 'BPM correction applied'),
+                        ('RQLINAPP', lin_applied, 'Linearity correction applied')):
+        c.value(key, 'N/A' if v is None else bool(v), txt)
+
+    cards, failed, warned = _flag_cards('RQ', RQ_HARD, RQ_WARN, c.fail, c.warn)
+    cards.update(c.vals)
+    return cards, failed, warned
+
+
+# =====================================================================================
+# C. Extracted cubes (L2)
+# =====================================================================================
+
+CQ_NANFR_MAX = 0.02      # NaN voxel fraction inside the FOV (hard)
+CQ_XCHI2_MAX = 5.0       # median reduced chi^2 of R @ cube vs L1 on trace pixels (hard)
+CQ_LSFAIL_MAX = 0.01     # failed per-lenslet lsmr fraction (hard, chi^2 path)
+CQ_XRES_WARN = 0.10      # residual / data RMS on trace pixels
+CQ_NEGFR_WARN = 0.01     # voxels < -3 sigma
+CQ_ERRINF_WARN = 0.01    # non-finite error voxels inside the FOV
+CQ_LSCHI_WARN = 5.0      # median per-lenslet chi^2/dof (chi^2 path)
+CQ_TRACE_FRAC = 0.05     # trace pixel: profile weight >= 5% of the median
+CQ_BRIGHT_NSIG = 5.0     # CQXCHI2S pixels: |model| > 5 sigma
+# CQXCHI2S warning limits per mode family ⚑: above the PSF-model floor (LowRes ~2-3,
+# MedRes 13-70); LowRes-L point source: ~26 unshifted rectmat, ~9 shifted.
+CQ_XCHI2S_WARN = {'LowRes': 15.0, 'MedRes': 100.0}
+CQ_XCHI2S_DEFAULT = 15.0
+
+
+def cq_xchi2s_limit(ifsmode):
+    if ifsmode:
+        for k, v in CQ_XCHI2S_WARN.items():
+            if str(ifsmode).startswith(k):
+                return v
+    return CQ_XCHI2S_DEFAULT
+
+CQ_HARD = ['CQRMPAR', 'CQWCS', 'CQL1QC', 'CQNANFR', 'CQXCHI2', 'CQLSFAIL']
+CQ_WARN = ['CQXCHI2S', 'CQXRES', 'CQNEGFR', 'CQERRINF', 'CQLSCHI']
+
+
+def cube_qc(*, R_det, cube, cube_err, data, sigma, path, ifsmode=None,
+            wave_modes=None, l1_header=None, rmat_flag=None, rmat_name=None,
+            rmat_path=None, lsq_diag=None, shifted=None):
+    """QC cards for one extracted cube (section C of QC_indicators_proposal.md).
+
+    R_det : rectmat oriented (N_det_pixels, N_voxels), the forward model R_det @ cube
+    cube, cube_err : extracted cube and its 1-sigma error, BEFORE the lenslet flat
+                     (the flat is not part of the forward model)
+    data, sigma : the L1 slope image and its 1-sigma uncertainty
+    path : 'opt' or 'chi'
+    wave_modes : IFS modes with a wavelength table (scales_basic.SCALES_WAVE_CONFIG_UM)
+    l1_header : header carrying the L1's RQ cards (its RQFLAG feeds CQL1QC)
+    rmat_flag : the rectmat's QCFLAG if known ('GOOD'/'BAD'), else None (N/A)
+    rmat_path : rectmat .npz; its embedded header (shifted rectmats from
+                start_scales_rmat_shift) supplies rmat_flag and shifted when not given
+    lsq_diag : solve_weighted_lsq_per_lenslet diagnostics (chi^2 path)
+    shifted : whether the rectmat was shift-corrected (None = unknown)
+
+    Returns (cards, failed, warned).
+    """
+    import scipy.sparse as sp
+    c = _Checks()
+    R = sp.csr_matrix(R_det)
+    A = np.asarray(cube, float).ravel()
+    E = np.asarray(cube_err, float).ravel()
+    d = np.asarray(data, float).ravel()
+    s = np.asarray(getattr(sigma, 'array', sigma), float).ravel()
+
+    if rmat_path is not None and (rmat_flag is None or shifted is None):
+        try:
+            from scalesdrp.primitives.scales_basic import read_rectmat_header
+            rh = read_rectmat_header(rmat_path)
+        except Exception:
+            rh = None
+        if rmat_flag is None and rh is not None:
+            rmat_flag = rh.get('QCFLAG')
+        if shifted is None:
+            shifted = rh is not None and 'RSDX' in rh
+    c.value('CQPATH', path, 'Extraction path (opt / chi)')
+    if rmat_name:
+        c.value('CQRMAT', str(rmat_name)[-68:], 'Rectmat used')
+    if shifted is not None:
+        c.value('CQRMSH', bool(shifted), 'Rectmat was shift-corrected')
+
+    c.hard('CQRMPAR', rmat_flag if rmat_flag else 'N/A', rmat_flag == 'BAD',
+           'QCFLAG of the rectmat', na=not rmat_flag)
+    if wave_modes is not None and ifsmode is not None:
+        ok = ifsmode in wave_modes
+        c.hard('CQWCS', ok, not ok, 'Wavelength axis from the mode table')
+    else:
+        c.hard('CQWCS', None, False, 'Wavelength axis from the mode table', na=True)
+    l1f = l1_header.get('RQFLAG') if l1_header is not None else None
+    c.hard('CQL1QC', l1f if l1f else 'N/A', l1f == 'BAD', 'QCFLAG of the L1 ramp fit',
+           na=not l1f)
+
+    # voxels inside the FOV: rectmat column has any weight
+    fov = np.diff(R.tocsc().indptr) > 0
+    nan_fr = float(np.mean(~np.isfinite(A[fov]))) if fov.any() else np.nan
+    c.hard('CQNANFR', nan_fr, nan_fr > CQ_NANFR_MAX,
+           f'NaN voxel fraction in FOV, max {CQ_NANFR_MAX}')
+
+    # Forward model vs L1 on trace pixels (rectmat rows with total weight >= 5% of the
+    # median nonzero weight): chi^2 path only, R_C2 @ cube before the lenslet flat. On
+    # the optimal path the channels overlap along the trace, so R_OPT^T @ cube
+    # double-counts light and is not a model of the image (EXT-01).
+    #   CQXCHI2  (hard): median per-pixel chi^2. Background-dominated pixels set it, so
+    #            it catches a globally wrong noise model or a badly wrong rectmat.
+    #   CQXCHI2S (warn): mean chi^2 over bright trace pixels (|model| > 5 sigma), which
+    #            responds to misregistration. Its limit is per mode because of the PSF-
+    #            model floor (bright-pixel chi^2 ~2-3 for LowRes spots, 13-70 MedRes).
+    if path == 'chi':
+        w = np.asarray(abs(R).sum(axis=1)).ravel()
+        wpos = w[w > 0]
+        trace = ((w >= CQ_TRACE_FRAC * np.median(wpos)) if wpos.size
+                 else np.zeros_like(w, bool))
+        good = trace & np.isfinite(d) & np.isfinite(s) & (s > 0)
+        model = R @ np.nan_to_num(A)
+        r = d[good] - model[good]
+        z2 = (r / s[good]) ** 2
+        xchi2 = float(np.median(z2)) if z2.size else np.nan
+        c.hard('CQXCHI2', xchi2, xchi2 > CQ_XCHI2_MAX,
+               f'Median chi2/px, R@cube vs L1 on traces, max {CQ_XCHI2_MAX:g}')
+        c.value('CQNTRACE', int(good.sum()), 'Trace pixels used for CQXCHI2')
+        bright = np.abs(model[good]) > CQ_BRIGHT_NSIG * s[good]
+        xs = float(np.mean(z2[bright])) if bright.any() else np.nan
+        lim = cq_xchi2s_limit(ifsmode)
+        c.soft('CQXCHI2S', xs, xs > lim,
+               f'Mean chi2/px, |model|>{CQ_BRIGHT_NSIG:g} sigma, warn > {lim:g}',
+               na=not bright.any())
+        c.value('CQNBRITE', int(bright.sum()), 'Bright trace pixels used for CQXCHI2S')
+        xres = (float(np.sqrt(np.sum(r ** 2) / np.sum(d[good] ** 2)))
+                if z2.size and np.sum(d[good] ** 2) > 0 else np.nan)
+        c.soft('CQXRES', xres, xres > CQ_XRES_WARN,
+               f'Resid/data RMS on traces, warn > {CQ_XRES_WARN:g}')
+    else:
+        for key, txt in (('CQXCHI2', 'Median chi2/px R@cube vs L1 (chi2 path only)'),):
+            c.hard(key, None, False, txt, na=True)
+        for key, txt in (('CQXCHI2S', 'Bright-pixel chi2/px (chi2 path only)'),
+                         ('CQXRES', 'Resid/data RMS on traces (chi2 path only)')):
+            c.soft(key, None, False, txt, na=True)
+
+    ok = fov & np.isfinite(A) & np.isfinite(E) & (E > 0)
+    neg = float(np.mean(A[ok] < -3 * E[ok])) if ok.any() else np.nan
+    c.soft('CQNEGFR', neg, neg > CQ_NEGFR_WARN,
+           f'Voxels < -3 sigma, warn > {CQ_NEGFR_WARN:g}')
+    einf = float(np.mean(~np.isfinite(E[fov]))) if fov.any() else np.nan
+    c.soft('CQERRINF', einf, einf > CQ_ERRINF_WARN,
+           f'Non-finite error voxels in FOV, warn > {CQ_ERRINF_WARN:g}')
+
+    if lsq_diag is not None:
+        failed_l = np.asarray(lsq_diag['failed'], bool)
+        touched = failed_l | (np.asarray(lsq_diag['n_dof']) != 0)
+        lf = float(failed_l[touched].mean()) if touched.any() else np.nan
+        c.hard('CQLSFAIL', lf, lf > CQ_LSFAIL_MAX,
+               f'Failed per-lenslet lsmr fraction, max {CQ_LSFAIL_MAX}')
+        lc = np.asarray(lsq_diag['chi2_per_dof'], float)
+        lcm = float(np.nanmedian(lc)) if np.isfinite(lc).any() else np.nan
+        c.soft('CQLSCHI', lcm, lcm > CQ_LSCHI_WARN,
+               f'Median lenslet chi2/dof, warn > {CQ_LSCHI_WARN:g}')
+    else:
+        c.hard('CQLSFAIL', None, False, 'Failed per-lenslet lsmr fraction', na=True)
+        c.soft('CQLSCHI', None, False, 'Median lenslet chi2/dof', na=True)
+
+    cards, failed, warned = _flag_cards('CQ', CQ_HARD, CQ_WARN, c.fail, c.warn)
+    cards.update(c.vals)
+    return cards, failed, warned
+
+
+# =====================================================================================
+# A. Monochromator calibration (start_scales_calib_sa, per IFS mode)
+# =====================================================================================
+
+MQ_NLAM_MIN = 7          # monochromator wavelengths used (hard)
+MQ_LAM_TOL = 0.05        # um: lams must reach the mode band edges to within this (hard) ⚑
+MQ_LENSFR_MIN = 0.95     # lenslets with >= 90% wavelength coverage / lenslets with any fit (hard) ⚑
+MQ_GFAIL_MAX = 0.05      # Gaussian spot-fit failure fraction (hard) ⚑
+MQ_RMEMPTY_MAX = 0.02    # empty rectmat voxels for covered lenslets (hard) ⚑
+MQ_WAVRMS_WARN = 0.1     # px, leave-one-wavelength-out residual ⚑
+MQ_FILLFR_WARN = 0.05    # filled / all grid spots ⚑
+MQ_OFFGRD_WARN = 0.15    # off-grid distance, pitch units
+MQ_RSPREAD_WARN = 0.3    # (R_P84 - R_P16) / R_med ⚑
+
+MQ_HARD = ['QNLAM', 'QLAMCOV', 'QLENSFR', 'QGFAILF', 'QRMEMPTY', 'QSTEPERR']
+MQ_WARN = ['QWAVRMS', 'QFILLFR', 'QNCOLL', 'QOFFGRD', 'QRSPRD', 'QRESANK']
+
+
+def mono_qc(*, lams, fitarr, posarr=None, band=None, n_gfail=None, res=None, sres=None,
+            wloo_cards=None, sinfo=None, filled_set=None, rmat=None, rmat_name=None,
+            steps_failed=(), cov_frac=0.9):
+    """QC cards for one monochromator calibration (section A of QC_indicators_proposal.md).
+
+    lams : monochromator wavelengths used [um]
+    fitarr : Gaussian spot fits (nlam, ny, nx, npar), NaN where no spot
+    posarr : spot boxes (nlam, ny, nx, 7); with n_gfail gives the fit-failure fraction
+    band : (lmin, lmax) of the mode [um]
+    res : estimate_spectral_resolution result (R_pct)
+    sres : spot_residuals result (rms_gauss, rms_ank)
+    wloo_cards : wavelength_loo_residuals cards (QWAVRMS ...)
+    sinfo : assign_spots_to_grid diagnostics (LowRes); filled_set : fill_missing_spots
+    rmat : the default rectmat, OPT orientation (N_voxels, N_det), voxel = x + nx*(y + ny*lam)
+    steps_failed : names of diagnostic steps that raised
+
+    Returns (cards, failed, warned).
+    """
+    import scipy.sparse as sp
+    c = _Checks()
+    lams = np.asarray(lams, float).ravel()
+    fa = np.asarray(fitarr, float)
+    nl, ny, nx = fa.shape[:3]
+
+    c.hard('QNLAM', int(lams.size), lams.size < MQ_NLAM_MIN,
+           f'Monochromator wavelengths used, min {MQ_NLAM_MIN}')
+    c.value('QLAMMIN', float(lams.min()) if lams.size else np.nan, 'Shortest wavelength used [um]')
+    c.value('QLAMMAX', float(lams.max()) if lams.size else np.nan, 'Longest wavelength used [um]')
+    if band is not None and lams.size:
+        cov = bool(lams.min() <= band[0] + MQ_LAM_TOL and lams.max() >= band[1] - MQ_LAM_TOL)
+        c.hard('QLAMCOV', cov, not cov,
+               f'Lams cover {band[0]:g}-{band[1]:g} um to {MQ_LAM_TOL:g} um')
+    else:
+        c.hard('QLAMCOV', None, False, 'Lams cover the mode band', na=True)
+
+    ok = np.isfinite(fa[..., 0])
+    covl = ok.mean(axis=0)
+    covered = covl >= cov_frac
+    nany = int((covl > 0).sum())
+    lensfr = float(covered.sum() / nany) if nany else np.nan
+    c.hard('QLENSFR', lensfr, lensfr < MQ_LENSFR_MIN,
+           f'Lenslets >= {cov_frac:.0%} wavelength coverage, min {MQ_LENSFR_MIN}')
+    c.value('QNLENS', int(covered.sum()), f'Lenslets with >= {cov_frac:.0%} coverage')
+
+    if n_gfail is not None and posarr is not None:
+        pa = np.asarray(posarr, float)
+        natt = int(np.isfinite(pa[..., [1, 2, 4, 5]]).all(axis=-1).sum())
+        gf = n_gfail / natt if natt else np.nan
+        c.hard('QGFAILF', gf, gf > MQ_GFAIL_MAX, f'Gaussian spot-fit failures, max {MQ_GFAIL_MAX}')
+    else:
+        c.hard('QGFAILF', None, False, 'Gaussian spot-fit failures', na=True)
+
+    if rmat is not None:
+        R = sp.csr_matrix(rmat)
+        nnz = np.diff(R.indptr)
+        if nnz.size % (ny * nx) == 0:
+            nnz = nnz.reshape(-1, ny, nx)
+            empty = float(np.mean(nnz[:, covered] == 0)) if covered.any() else np.nan
+        else:
+            empty = np.nan
+        c.hard('QRMEMPTY', empty, empty > MQ_RMEMPTY_MAX,
+               f'Empty rectmat voxels, covered lenslets, max {MQ_RMEMPTY_MAX}')
+        if rmat_name:
+            c.value('QRMAT', str(rmat_name)[-68:], 'Rectmat used for QRMEMPTY')
+    else:
+        c.hard('QRMEMPTY', None, False, 'Empty rectmat voxels', na=True)
+
+    steps = [s for s in steps_failed if s]
+    c.hard('QSTEPERR', len(steps), len(steps) > 0, 'Diagnostic steps that raised')
+    if steps:
+        c.value('QSTEPS', ','.join(steps)[:68], 'Steps that raised')
+
+    # ---- warnings and values
+    if wloo_cards:
+        v = _f(wloo_cards.get('QWAVRMS', (np.nan,))[0])
+        c.soft('QWAVRMS', v, v > MQ_WAVRMS_WARN, f'LOO wavelength resid [px], warn > {MQ_WAVRMS_WARN:g}')
+    else:
+        c.soft('QWAVRMS', None, False, 'LOO wavelength resid [px]', na=True)
+    if filled_set is not None:
+        nfill = len(filled_set)
+        tot = int(ok.sum())
+        ff = nfill / tot if tot else np.nan
+        c.soft('QFILLFR', ff, ff > MQ_FILLFR_WARN, f'Filled / all grid spots, warn > {MQ_FILLFR_WARN:g}')
+    else:
+        c.soft('QFILLFR', None, False, 'Filled / all grid spots', na=True)
+    if sinfo is not None:
+        nc = int(sinfo.get('ncollide', 0))
+        c.soft('QNCOLL', nc, nc > 0, 'Grid-assignment cell collisions')
+        f = np.asarray(sinfo.get('f', np.nan), float)
+        og = float(np.nanmedian(f)) if np.isfinite(f).any() else np.nan
+        c.soft('QOFFGRD', og, og > MQ_OFFGRD_WARN, f'Median off-grid distance [pitch], warn > {MQ_OFFGRD_WARN:g}')
+    else:
+        c.soft('QNCOLL', None, False, 'Grid-assignment cell collisions', na=True)
+        c.soft('QOFFGRD', None, False, 'Median off-grid distance [pitch]', na=True)
+    if res is not None and res.get('R_pct') is not None:
+        rp = np.asarray(res['R_pct'], float)
+        rmed = float(np.nanmedian(rp[:, 1]))
+        spread = float(np.nanmedian((rp[:, 2] - rp[:, 0]) / rp[:, 1]))
+        c.value('QRMED', rmed, 'Median spectral resolving power (Gaussian)')
+        c.soft('QRSPRD', spread, spread > MQ_RSPREAD_WARN,
+               f'(R_P84-R_P16)/R_med, warn > {MQ_RSPREAD_WARN:g}')
+    else:
+        c.soft('QRSPRD', None, False, 'Resolving-power spread', na=True)
+    if sres is not None:
+        rg = np.asarray(sres.get('rms_gauss'), float) if sres.get('rms_gauss') is not None else None
+        ra = np.asarray(sres.get('rms_ank'), float) if sres.get('rms_ank') is not None else None
+        g = float(np.nanmedian(rg)) if rg is not None and np.isfinite(rg).any() else np.nan
+        a = float(np.nanmedian(ra)) if ra is not None and np.isfinite(ra).any() else np.nan
+        c.value('QRESGAU', g, 'Median spot resid RMS, Gaussian [% of peak]')
+        c.soft('QRESANK', a, a > g, 'Median spot resid RMS, A&K [%]; warn > Gaussian',
+               na=not np.isfinite(a))
+    else:
+        c.soft('QRESANK', None, False, 'Median spot resid RMS, A&K [%]', na=True)
+
+    cards, failed, warned = _flag_cards('MQ', MQ_HARD, MQ_WARN, c.fail, c.warn)
+    cards.update(c.vals)
+    return cards, failed, warned

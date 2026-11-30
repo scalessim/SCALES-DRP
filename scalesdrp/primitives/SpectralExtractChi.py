@@ -18,6 +18,7 @@ from astropy.coordinates import Angle
 from astropy.wcs import WCS
 import os
 import scalesdrp.primitives.scales_basic as scbasic
+import scalesdrp.primitives.qc as qc
 from scalesdrp.core.scales_proctab import Proctab
 from scalesdrp.core.scales_pkg_resources import get_resource_path
 import logging
@@ -199,12 +200,13 @@ class SpectralExtractChi(BasePrimitive):
                 A_opt = A_guess_cube.reshape(FLUX_SHAPE_3D)
                 A_opt_err = A_guess_cube_err.reshape(FLUX_SHAPE_3D)
 
-                A_optimal_nnls = scbasic.solve_weighted_lsq_per_lenslet(
+                A_optimal_nnls, lsq_diag = scbasic.solve_weighted_lsq_per_lenslet(
                     R_for_extract,
                     data_vector_d,
                     var_total_vector,
                     A_guess_vector,
                     FLUX_SHAPE_3D,
+                    return_diagnostics=True,
                     logger=self.logger)
 
                 Amp_chi_square = A_optimal_nnls.reshape(FLUX_SHAPE_3D)
@@ -213,6 +215,20 @@ class SpectralExtractChi(BasePrimitive):
                     R_matrix=R_for_extract,
                     variance_vector=var_total_vector,
                     flux_shape_3d=FLUX_SHAPE_3D)
+
+                # L2 cube QC cards (CQ*, QCFLAG; section C of QC_indicators_proposal.md).
+                # The forward model uses the cube before the lenslet flat.
+                try:
+                    cq_cards, cq_failed, cq_warned = qc.cube_qc(
+                        R_det=R_for_extract, cube=Amp_chi_square,
+                        cube_err=Amp_chi_square_err,
+                        data=data_vector_d, sigma=np.sqrt(var_total_vector), path='chi',
+                        ifsmode=ifsmode, wave_modes=scbasic.SCALES_WAVE_CONFIG_UM,
+                        l1_header=self.action.args.ccddata.header, rmat_name=rmat_chi, rmat_path=calib_path+rmat_chi,
+                        lsq_diag=lsq_diag)
+                except Exception as e:
+                    self.logger.warning(f"Cube QC cards not computed: {e}")
+                    cq_cards = None
 
                 if self.config.instrument.apply_lens_flat == True:
 
@@ -245,6 +261,14 @@ class SpectralExtractChi(BasePrimitive):
                     wcs=wcs,
                     wave_info=wave_info)
 
+                if cq_cards is not None:
+                    qc.set_cards(self.action.args.ccddata.header, cq_cards)
+                    self.logger.info(
+                        f"Chi-square cube QC: {cq_cards['QCFLAG'][0]}"
+                        + (f", failed {cq_failed}" if cq_failed else "")
+                        + (f", warnings {cq_warned}" if cq_warned else ""))
+                else:
+                    self.action.args.ccddata.header['QCFLAG'] = ('BAD', 'QC failed to run')
                 self.action.args.ccddata.header['HISTORY'] = (f'chi_square extraction performed using {os.path.basename(rmat_chi)}')
                 self.action.args.ccddata.header['HISTORY'] = 'WCS keywords updated (purely linear).'
 

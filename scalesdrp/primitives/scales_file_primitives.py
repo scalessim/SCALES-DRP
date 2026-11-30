@@ -707,6 +707,10 @@ def scales_fits_writer(
             "bit 2: saturated neighbor caused earlier cutoff"
         )
 
+        hdu_dq.header["DQ3"] = (
+            "bit 3: invalid saturation-map value"
+        )
+
         hdus_to_save.append(hdu_dq)
 
     # ------------------------------------------------------------------

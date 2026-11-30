@@ -17,6 +17,7 @@ from astropy.coordinates import Angle
 from astropy.wcs import WCS
 import os
 import scalesdrp.primitives.scales_basic as scbasic
+import scalesdrp.primitives.qc as qc
 from scalesdrp.core.scales_proctab import Proctab
 from scalesdrp.core.scales_pkg_resources import get_resource_path
 import logging
@@ -200,6 +201,24 @@ class SpectralExtractOptimal(BasePrimitive):
                 input_header=self.action.args.ccddata.header,
                 wcs=wcs,
                 wave_info=wave_info)
+
+            # L2 cube QC cards (CQ*, QCFLAG; section C of QC_indicators_proposal.md).
+            # The forward model uses the cube before the lenslet flat.
+            try:
+                cq_cards, cq_failed, cq_warned = qc.cube_qc(
+                    R_det=R_matrix.T, cube=A_guess_cube, cube_err=A_guess_cube_err,
+                    data=data_image, sigma=sigma_image, path='opt',
+                    ifsmode=ifsmode, wave_modes=scbasic.SCALES_WAVE_CONFIG_UM,
+                    l1_header=self.action.args.ccddata.header, rmat_name=rmat_opt,
+                    rmat_path=calib_path+rmat_opt)
+                qc.set_cards(self.action.args.ccddata.header, cq_cards)
+                self.logger.info(
+                    f"Optimal cube QC: {cq_cards['QCFLAG'][0]}"
+                    + (f", failed {cq_failed}" if cq_failed else "")
+                    + (f", warnings {cq_warned}" if cq_warned else ""))
+            except Exception as e:
+                self.logger.warning(f"Cube QC cards not written: {e}")
+                self.action.args.ccddata.header['QCFLAG'] = ('BAD', 'QC failed to run')
 
             opt_rslt = CCDData(
                 data=A_opt,
