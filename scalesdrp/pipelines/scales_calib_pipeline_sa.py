@@ -94,10 +94,13 @@ class Scales_Calib_Pipeline_SA(BasePipeline):
         return action.args
 
     def action_planner(self, action, context):
+
         try:
             self.context.pipeline_logger.info(
-                "******* FILE TYPE DETERMINED AS %s" % action.args.imtype
+                "******* FILE TYPE DETERMINED AS %s"
+                % action.args.imtype
             )
+
         except (AttributeError, TypeError, ValueError):
             self.context.pipeline_logger.warning(
                 "******* FILE TYPE is NOT determined. "
@@ -106,27 +109,33 @@ class Scales_Calib_Pipeline_SA(BasePipeline):
             return False
 
         camera = action.args.ccddata.header['CAMERA'].upper()
+
         self.context.pipeline_logger.info(
             "******* Observing MODE is %s " % camera
         )
 
         if action.args.in_proctab:
-            if len(action.args.last_suffix) > 0:
-                self.context.pipeline_logger.warning(
-                    "Already processed (already in proctab up to %s)"
-                    % action.args.last_suffix
-                )
-            else:
-                self.context.pipeline_logger.warning(
-                    "Already processed (already in proctab)"
-                )
+            self.context.pipeline_logger.info(
+                "File already in proctab. "
+                "Checking requested calibration products."
+            )
 
-        if action.args.in_proctab and not context.config.instrument.clobber:
-            self.context.pipeline_logger.warning("Pushing noop to queue")
-            context.push_event("noop", action.args)
+        # Allow all supported calibration files to proceed,
+        # regardless of their presence in the processing table.
+        if action.args.imtype in ["BIAS", "DARK", "FLATLAMP", "CALUNIT"]:
 
-        elif action.args.imtype in ["BIAS", "DARK", "FLATLAMP", "CALUNIT"]:
+            self.context.pipeline_logger.info(
+                "Pushing process_calib event for %s",
+                action.args.name
+            )
+
             context.push_event("process_calib", action.args)
+
+        else:
+            self.context.pipeline_logger.warning(
+                "Unsupported calibration IMTYPE: %r",
+                action.args.imtype
+            )
 
         return True
 
