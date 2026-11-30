@@ -170,8 +170,16 @@ class RampFit(BasePrimitive):
                     with fits.open(calib_path+sat_map_file) as hdul:
                         sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
+            # Gain (e-/DN): the scalar above, or a map if gain_map_{cam}_{mode} is
+            # set in the config. ramp_fit uses it for the photon noise and returns
+            # slope and uncertainty in DN/s.
+            gain, gain_desc = scbasic.resolve_gain(
+                self.config.instrument, calib_path, obsmode, det_config, gain,
+                logger=self.logger)
+            self.action.args.ccddata.header['HISTORY'] = f'Ramp fit gain: {gain_desc}'
+
             sci_im_full_original = self.action.args.ccddata.data
-            
+
             existing_l1_name = scbasic.find_existing_proc_file(
                 input_filename=filename,
                 suffix="_L1",
@@ -212,11 +220,8 @@ class RampFit(BasePrimitive):
                 uncert = scbasic.estimate_uncert_single_read(
                     image_dn=final_slope,
                     readnoise_map_dn=SIG_map_scaled,
-                    gain=gain)
-                
-                final_slope *= gain   # e-/s
-                uncert *= gain        # e-/s
-                
+                    gain=gain)        # DN
+
                 self.action.args.ccddata.dq = None
                 self.action.args.ccddata.chisq = None
 
@@ -245,12 +250,8 @@ class RampFit(BasePrimitive):
                         total_exptime,
                         SIG_map_scaled,
                         group_dq = good_read_mask,
-                        gain = gain)
-                    
-                    final_slope *= gain   # e-/s
-                    final_reset *= gain   # e-
-                    uncert *= gain        # e-/s
-                
+                        gain = gain)      # slope, uncert in DN/s; reset in DN
+
                 elif self.config.instrument.apply_sat_mask == False:
 
                     self.action.args.ccddata.dq = None
@@ -262,13 +263,11 @@ class RampFit(BasePrimitive):
                         total_exptime,
                         SIG_map_scaled,
                         group_dq = None,
-                        gain = gain)
-
-                    final_slope *= gain   # e-/s
-                    final_reset *= gain   # e-
-                    uncert *= gain        # e-/s
+                        gain = gain)      # slope, uncert in DN/s; reset in DN
 
                 self.action.args.ccddata.header['HISTORY'] =(f'Readnoise map applied using {os.path.basename(readnoise)}')
+                info = scbasic.RAMP_FIT_LAST_INFO
+                self.logger.info(f"Ramp fit: OLS fallback for {100 * info.get('ols_frac', np.nan):.3f}% of pixels")
 
                 #print('NaNs in the slope data=',np.isnan(final_slope).sum())
                 self.action.args.ccddata.chisq = chisq

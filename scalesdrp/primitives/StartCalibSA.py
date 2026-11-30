@@ -92,7 +92,6 @@ class StartCalibSA(BasePrimitive):
         create_sat = bool(self.config.instrument.create_sat_map)
         create_bpm = bool(self.config.instrument.create_bpm)
         create_rn = bool(self.config.instrument.create_readnoise)
-        create_rectmat = bool(self.config.instrument.create_rectmat)
 
         if obsmode =='Im':
             rmat1 = sparse.load_npz(calib_path+self.context.bpmat_img)
@@ -213,7 +212,9 @@ class StartCalibSA(BasePrimitive):
             requested_suffixes.append("_L12")
         if imtype == "DARK" and create_rn:
             requested_suffixes.append("_L13")
-        if imtype == "CALUNIT" and create_rectmat:
+        #CALUNIT frames are always ramp-fitted (L1), so the *_mcalunit.fits masters can be
+        #built; create_rectmat only controls whether ProcessMonochrom then runs on them
+        if imtype == "CALUNIT":
             requested_suffixes.append("_L1")
 
         if not requested_suffixes:
@@ -425,6 +426,16 @@ class StartCalibSA(BasePrimitive):
                 self.logger.error(msg)
                 raise ValueError(msg)
 
+        #the saturation map is in linearity-corrected units, so the saturation mask is
+        #only valid on linearity-corrected ramps
+        if (sci_im_full_original.ndim == 3 and self.config.instrument.apply_sat_mask == True
+                and self.config.instrument.do_linearity != True):
+            msg = ("apply_sat_mask=True requires non-linearity correction. "
+                   "Set do_linearity=True, or apply_sat_mask=False to ramp-fit "
+                   "without the saturation mask.")
+            self.logger.error(msg)
+            raise ValueError(msg)
+
         raw_before_linearity = None
         corrected_cube = None
         sat_mask = None
@@ -498,6 +509,13 @@ class StartCalibSA(BasePrimitive):
         
         ############# RAMP FITTING ###################################################
         quality_map = None
+        # Gain (e-/DN): the scalar set above, or a map if gain_map_{cam}_{mode} is
+        # set in the config. ramp_fit uses it for the photon noise and returns
+        # slope and uncertainty in DN/s.
+        gain, gain_desc = scbasic.resolve_gain(
+            self.config.instrument, calib_path, obsmode, det_config, gain,
+            logger=self.logger)
+        self.action.args.ccddata.header['HISTORY'] = f'Ramp fit gain: {gain_desc}'
         chisq = None
         sci_im_full_original = self.action.args.ccddata.data
         
@@ -506,10 +524,7 @@ class StartCalibSA(BasePrimitive):
             uncert = scbasic.estimate_uncert_single_read(
                 image_dn=final_slope,
                 readnoise_map_dn=SIG_map_scaled,
-                gain=1.0)
-            
-            final_slope *= gain   # e-/s
-            uncert *= gain        # e-/s
+                gain=gain)        # DN
 
             self.action.args.ccddata.dq = None
             self.action.args.ccddata.chisq = None
@@ -532,7 +547,8 @@ class StartCalibSA(BasePrimitive):
                     good_read_mask=good_read_mask,
                     output_dir=plot_dir,
                     save_prefix=f"{self.action.args.name}_lin_dign",
-                    skip_initial_reads=2,
+                    #0, not 2: ramps can have only 2 reads (e.g. 1 s LowRes-M/KLM frames)
+                    skip_initial_reads=0,
                     minimum_signal_dn=0.0,
                     show=False)
                 plt.close(fig)
@@ -548,10 +564,6 @@ class StartCalibSA(BasePrimitive):
                     group_dq = good_read_mask,
                     gain = gain)
                 
-                final_slope *= gain   # e-/s
-                final_reset *= gain   # e-
-                uncert *= gain        # e-/s
-                
             elif self.config.instrument.apply_sat_mask == False:
                 self.logger.info("+++++++++++ Saturation correction is turned off +++++++++++")
                 self.action.args.ccddata.dq = None
@@ -564,10 +576,6 @@ class StartCalibSA(BasePrimitive):
                     SIG_map_scaled,
                     group_dq = None,
                     gain = gain)
-                
-                final_slope *= gain   # e-/s
-                final_reset *= gain   # e-
-                uncert *= gain        # e-/s
 
             self.action.args.ccddata.header['HISTORY'] =(f'Readnoise map applied using {os.path.basename(readnoise)}')
             self.action.args.ccddata.chisq = chisq

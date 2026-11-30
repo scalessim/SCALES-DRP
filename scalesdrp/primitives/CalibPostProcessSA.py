@@ -24,7 +24,7 @@ class CalibPostProcessSA(BasePrimitive):
 
     """
     This function correct a raw read for channel bias, alternative column noise, and 1/f noise.
-    The core of this function is `import scalesdrp.primitives.reference as reference`. 
+    The core of this function is `import scalesdrp.primitives.reference as reference`.
     No external calibration files are involved.
         Args:
             data_image: The (N,H,W) input ramp cube.
@@ -45,7 +45,7 @@ class CalibPostProcessSA(BasePrimitive):
         plot_dir = self.config.instrument.plot_directory
         package = __name__.split('.')[0]
         calibfilepath = self.context.calib_file_path
-        calib_dir = str(get_resource_path(package, calibfilepath))+'/'    
+        calib_dir = str(get_resource_path(package, calibfilepath))+'/'
         create_linearity = bool(self.config.instrument.create_linearity_coeff)
         create_sat = bool(self.config.instrument.create_sat_map)
         create_bpm = bool(self.config.instrument.create_bpm)
@@ -79,12 +79,12 @@ class CalibPostProcessSA(BasePrimitive):
                 exptime = group["params"]["exptime"]
                 filenames = group["filenames"]
                 paths = group["paths"]
-                
+
                 lin_data = []
                 hdrm=None
                 for filename, filepath in zip(filenames, paths):
                     #filepath = os.path.join(output_dir,filename)
-                    
+
                     if not os.path.isfile(filepath):
                         msg = (
                             f"L11 file listed in processing table "
@@ -104,15 +104,15 @@ class CalibPostProcessSA(BasePrimitive):
                             hdrm = hdul[0].header.copy()
 
                         lin_data.append(data)
-                
+
                 lin_data = np.stack(lin_data,axis=0)
-                
+
                 self.logger.info(
                     f"Creating linearity coefficients from {len(filenames)} "
                     f"L11 ramps: CAMERA={camera}, "
                     f"MCLOCK={mclock}, EXPTIME={exptime}:"
                     "WAIT WAIT WAIT")
-                
+
                 if camera=='IFS':
                     bpm = self.context.bpm_ifs
                     master_bpm = fits.getdata(calib_dir+bpm)
@@ -159,7 +159,7 @@ class CalibPostProcessSA(BasePrimitive):
                 with fits.open(calib_dir+sat_map_file) as hdul:
                     sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
                 lin_output_path = os.path.join(calib_dir,lin_filename)
-                
+
                 results = linearity_create.run_linearity_calibration(
                     ramps=lin_data,
                     saturation_map=sat_map,
@@ -235,12 +235,12 @@ class CalibPostProcessSA(BasePrimitive):
                 exptime = group["params"]["exptime"]
                 filenames = group["filenames"]
                 paths = group["paths"]
-                
+
                 sat_data = []
                 hdrm=None
                 for filename, filepath in zip(filenames, paths):
                     #filepath = os.path.join(output_dir,filename)
-                    
+
                     if not os.path.isfile(filepath):
                         msg = (
                             f"L11 file listed in processing table "
@@ -260,9 +260,9 @@ class CalibPostProcessSA(BasePrimitive):
                             hdrm = hdul[0].header.copy()
 
                         sat_data.append(data)
-                
+
                 sat_data = np.stack(sat_data,axis=0)
-                
+
                 self.logger.info(
                     f"Creating saturation map from {len(filenames)} "
                     f"L11 ramps: CAMERA={camera}, "
@@ -374,7 +374,7 @@ class CalibPostProcessSA(BasePrimitive):
                     flat_headers.append(header)
                 bpm_dark = np.stack(bpm_dark, axis=0)
                 bpm_flat = np.stack(bpm_flat, axis=0)
-                
+
                 self.logger.info(f"DARK stack shape: {bpm_dark.shape}")
                 self.logger.info(f"FLAT stack shape: {bpm_flat.shape}")
 
@@ -550,7 +550,7 @@ class CalibPostProcessSA(BasePrimitive):
                     flat_min_frames_bad_spatial=flat_params["min_frames_bad_spatial"],
                     save_pdf=False)
                 self.logger.info(f"BPM diagnostics saved: {diagnostics['png_path']}")
-                plt.close(diagnostics["figure"])                
+                plt.close(diagnostics["figure"])
                 self.logger.info(f"Finished Creating Im bad pixel map: "f"{bpm_output_path}")
 
         #---------------------------------------------------------------------------------------------
@@ -562,27 +562,36 @@ class CalibPostProcessSA(BasePrimitive):
                 min_reads=self.config.instrument.min_rn_reads,
                 min_files=self.config.instrument.minimum_rn_ramps,
                 suffix="_L13")
-            
+
             self.logger.info("Started creating the readnoise map")
-            
+            # rn_method: 'brandt' (default) = Brandt (2025) maximum likelihood over all
+            # read differences of every dark ramp (readnoise_brandt_from_dark_ramps; ramps
+            # read one at a time); 'pair_diff' = the earlier one-CDS-pair-per-file method.
+            rn_method = str(getattr(self.config.instrument, "rn_method", None) or "brandt").strip().lower()
+            if rn_method not in ("brandt", "pair_diff"):
+                raise ValueError(f"rn_method must be 'brandt' or 'pair_diff', got {rn_method!r}")
+
             for group in readnoise_files:
                 camera = group["params"]["camera"]
                 mclock = group["params"]["mclock"]
                 exptime = group["params"]["exptime"]
                 filenames = group["filenames"]
                 paths = group["paths"]
-                
+
                 rn_data = []
                 hdrm=None
                 for filename, filepath in zip(filenames, paths):
                     #filepath = os.path.join(output_dir,filename)
-                    
+
                     if not os.path.isfile(filepath):
                         msg = (
                             f"L13 file listed in processing table "
                             f"does not exist: {filepath}")
                         self.logger.error(msg)
                         raise RuntimeError(msg)
+
+                    if rn_method == "brandt":
+                        continue                    # read one at a time later
 
                     with fits.open(filepath,memmap=False) as hdul:
                         data = np.asarray(hdul[0].data,dtype=np.float32)
@@ -596,9 +605,10 @@ class CalibPostProcessSA(BasePrimitive):
                             hdrm = hdul[0].header.copy()
 
                         rn_data.append(data)
-                
-                rn_data = np.stack(rn_data,axis=0)
-                
+
+                if rn_method == "pair_diff":
+                    rn_data = np.stack(rn_data,axis=0)
+
                 self.logger.info(
                     f"Creating readnoise map from {len(filenames)} "
                     f"L13 ramps: CAMERA={camera}, "
@@ -628,19 +638,28 @@ class CalibPostProcessSA(BasePrimitive):
                         gain = self.context.gain_img_slow
 
                 rn_output_path = os.path.join(calib_dir,rn_filename)
-                rn, cds_noise, n_good, bad_rn, header = (
-                    rn_create.readnoise_from_cds_dark_exposures(
-                        rn_data,
-                        source_header=hdrm,
-                        gain=1,
-                        read0=1,
-                        read1=2,
-                        subtract_global=self.config.instrument.rn_sub_global,
-                        subtract_amp=self.config.instrument.rn_sub_amp,
-                        subtract_row=self.config.instrument.rn_sub_row,
-                        method="pair_diff",
-                        min_good=self.config.instrument.min_rn_reads,
-                        interpolation_kernel=3))
+                if rn_method == "brandt":
+                    rn, cds_noise, n_good, bad_rn, header = (
+                        rn_create.readnoise_brandt_from_dark_ramps(
+                            paths,
+                            clip_sigma=float(getattr(self.config.instrument, "rn_clip_sigma", None) or 6.0),
+                            skip_diffs=int(getattr(self.config.instrument, "rn_skip_diffs", None) or 0),
+                            interpolation_kernel=3,
+                            logger=self.logger))
+                else:
+                    rn, cds_noise, n_good, bad_rn, header = (
+                        rn_create.readnoise_from_cds_dark_exposures(
+                            rn_data,
+                            source_header=hdrm,
+                            gain=1,
+                            read0=1,
+                            read1=2,
+                            subtract_global=self.config.instrument.rn_sub_global,
+                            subtract_amp=self.config.instrument.rn_sub_amp,
+                            subtract_row=self.config.instrument.rn_sub_row,
+                            method="pair_diff",
+                            min_good=self.config.instrument.min_rn_reads,
+                            interpolation_kernel=3))
 
                 hdul = fits.HDUList([fits.PrimaryHDU(data=rn.astype(np.float32),header=header,),
                     fits.ImageHDU(data=cds_noise.astype(np.float32),name="CDS_NOISE_DN",),
@@ -662,18 +681,41 @@ class CalibPostProcessSA(BasePrimitive):
 
 
         #----------------------------------------------------------------------------------------------
-        if create_rectmat:
+        # skip_mcal_generation = True (with clobber = False): don't build the *_mcalunit.fits
+        # masters; ProcessMonochrom then uses the masters already in output_directory.
+        # clobber = True supersedes it: the masters are rebuilt and overwritten (with a warning).
+        # False (or missing): build them as usual (existing masters are kept unless clobber = True).
+        # The masters are built whenever there are CALUNIT L1 products, whatever create_rectmat
+        # is; create_rectmat only controls whether ProcessMonochrom then makes rectmats from them.
+        skip_mcal = bool(self.config.instrument.skip_mcal_generation)
+        if skip_mcal and self.context.clobber:
+            self.logger.warning(
+                "skip_mcal_generation = True is ignored because clobber = True: the "
+                f"*_mcalunit.fits masters in {output_dir} will be rebuilt and overwritten.")
+            skip_mcal = False
+        if skip_mcal:
+            existing_mcal = sorted(f for f in os.listdir(output_dir)
+                                   if f.endswith("_mcalunit.fits"))
+            self.logger.info(
+                "skip_mcal_generation = True: not building CALUNIT masters; "
+                f"{len(existing_mcal)} existing *_mcalunit.fits files in {output_dir}.")
+            if len(existing_mcal) == 0 and create_rectmat:
+                self.logger.warning(
+                    "skip_mcal_generation = True but no *_mcalunit.fits files were "
+                    f"found in {output_dir}: ProcessMonochrom will find nothing to "
+                    "process. Set skip_mcal_generation = False to build them.")
+
+        else:
             l1_dt = scbasic.get_proc_entries(proctab,suffix="_L1")
             if len(l1_dt) == 0:
-                msg = (
-                    "No L1 products were found in the processing table. "
-                    "Cannot create master calibration products.")
-                self.logger.error(msg)
-                raise RuntimeError(msg)
+                #no CALUNIT frames in this run (e.g. only darks/flats): nothing to combine
+                self.logger.info(
+                    "No CALUNIT L1 products in the processing table: "
+                    "no *_mcalunit.fits masters to build.")
+            else:
+                l1_groups = scbasic.group_files_by_header(l1_dt)
 
-            l1_groups = scbasic.group_files_by_header(l1_dt)
-
-            if len(l1_groups) == 0:
+            if len(l1_dt) > 0 and len(l1_groups) == 0:
                 msg = (
                     "L1 products were found, but no valid "
                     "calibration groups could be created.")
@@ -701,23 +743,24 @@ class CalibPostProcessSA(BasePrimitive):
                             f"{existing_master}. "
                             "Skipping master creation.")
                         continue
-                
+
                 self.logger.info(
                     f"Building master calibration "
                     f"{group_index}/{len(l1_groups)} "
                     f"from {len(filenames)} L1 files.")
                 self.logger.info(
                     f"Group parameters: {params}")
-                
+
                 data_stack = []
                 uncert_stack = []
                 chisq_stack = []
                 dq_stack = []
+                dq_missing = []
                 hdrm = None
 
                 for filename in filenames:
                     filepath = os.path.join(output_dir,filename)
-                    
+
                     if not os.path.isfile(filepath):
                         msg = (
                             f"L1 file listed in processing table "
@@ -748,7 +791,7 @@ class CalibPostProcessSA(BasePrimitive):
                                 f"match DATA shape {data.shape} in "
                                 f"{filename}.")
                         uncert_stack.append(uncert)
-                        
+
                         if "CHISQ" not in hdul:
                             raise RuntimeError(
                                 f"CHISQ extension missing from "
@@ -764,28 +807,37 @@ class CalibPostProcessSA(BasePrimitive):
                                 f"{filename}.")
                         chisq_stack.append(chisq)
 
-                        if "DQ" not in hdul:
-                            raise RuntimeError(
-                                f"DQ extension missing from "
-                                f"{filename}.")
+                        # DQ is optional: L1s made with
+                        # apply_sat_mask=False have no DQ extension.
+                        if "DQ" not in hdul or hdul["DQ"].data is None:
+                            dq_missing.append(filename)
+                        else:
+                            dq = np.asarray(
+                                hdul["DQ"].data,
+                                dtype=np.uint16)
 
-                        dq = np.asarray(
-                            hdul["DQ"].data,
-                            dtype=np.uint16)
-
-                        if dq.shape != data.shape:
-                            raise ValueError(
-                                f"DQ shape {dq.shape} does not "
-                                f"match DATA shape {data.shape} in "
-                                f"{filename}.")
-                        dq_stack.append(dq)
+                            if dq.shape != data.shape:
+                                raise ValueError(
+                                    f"DQ shape {dq.shape} does not "
+                                    f"match DATA shape {data.shape} in "
+                                    f"{filename}.")
+                            dq_stack.append(dq)
 
                 data_stack = np.stack(data_stack,axis=0)
                 uncert_stack = np.stack(uncert_stack,axis=0)
                 chisq_stack = np.stack(chisq_stack,axis=0)
-                dq_stack = np.stack(dq_stack,axis=0)
+                if dq_missing:
+                    self.logger.warning(
+                        f"DQ extension missing from {len(dq_missing)} of "
+                        f"{len(filenames)} L1 files (e.g. {dq_missing[0]}); "
+                        "master will be written without DQ.")
+                    dq_stack = None
+                    dq_history = "DQ not propagated (missing from input L1s)"
+                else:
+                    dq_stack = np.stack(dq_stack,axis=0)
+                    dq_history = "DQ propagated using bitwise OR of input L1 DQ maps"
                 n_slopes = data_stack.shape[0]
-                
+
                 self.logger.info(f"Master input stack shape: {data_stack.shape}")
                 combine_method = self.config.instrument.master_comb_met
 
@@ -813,7 +865,7 @@ class CalibPostProcessSA(BasePrimitive):
                     hdrm["HISTORY"] = (f"Master wavelength combined: {monowave}")
                     hdrm["HISTORY"] = ("UNCERT propagated during master combination")
                     hdrm["HISTORY"] = ("CHISQ propagated as median of contributing L1 values")
-                    hdrm["HISTORY"] = ("DQ propagated using bitwise OR of input L1 DQ maps")
+                    hdrm["HISTORY"] = dq_history
 
                     fits_writer_calib(
                         data=master,
@@ -847,7 +899,8 @@ class CalibPostProcessSA(BasePrimitive):
                         show=False)
                     self.logger.info(f"Master calibration diagnostic saved to {plot_path}")
 
-        if not (create_linearity or create_sat or create_bpm or create_readnoise or create_rectmat):
+        if not (create_linearity or create_sat or create_bpm or create_readnoise or create_rectmat
+                or len(l1_groups) > 0):
             self.logger.info("+++++++++++ All calibration process are turned off nothing to process +++++++++++")
             return self.action.args
 

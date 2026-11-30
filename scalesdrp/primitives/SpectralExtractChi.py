@@ -71,8 +71,9 @@ class SpectralExtractChi(BasePrimitive):
             modslnam = self.action.args.ccddata.header['MODSLNAM']
             dsprsnam = self.action.args.ccddata.header['DSPRSNAM']
             filter = self.action.args.ccddata.header['FILTER']
-            ifsmode = scbasic.select_ifsmode(modslnam,dsprsnam,filter)
             filename = self.action.args.ccddata.header.get("OFNAME")
+            ifsmode = scbasic.ifsmode_from_header(
+                self.action.args.ccddata.header, self.logger, filename)
 
             if det_config =='5.0 MHz':  #fast1.0
                 readnoise = fits.getdata(calib_path+self.context.sig_map_ifs_fast1)
@@ -162,6 +163,7 @@ class SpectralExtractChi(BasePrimitive):
                     os.path.basename(existing_l1_name))
             else:
                 l1_path = scbasic.get_l2_path_from_raw(
+                    suffix = "_chi_L2",
                     input_filename = filename,
                     output_dir = self.config.instrument.output_directory)
 
@@ -214,8 +216,18 @@ class SpectralExtractChi(BasePrimitive):
 
                 if self.config.instrument.apply_lens_flat == True:
 
-                    norm_flatlens, norm_flatlens_uncert = scbasic.load_and_normalize_lenslet_flat(
-                        ifsmode, logger=self.logger)
+                    # lenslet flat made by scales_calib_sa for the C2 rectmat (or, for
+                    # a shifted rectmat, the unshifted one): output dir, then calib
+                    norm_flatlens, norm_flatlens_uncert, lflat_path = \
+                        scbasic.load_lenslet_flat_for_rectmat(
+                            rmat_chi, ifsmode, FLUX_SHAPE_3D,
+                            [self.config.instrument.output_directory, calib_path],
+                            per_channel=bool(getattr(self.config.instrument,
+                                                     'lens_flat_per_channel', False)),
+                            logger=self.logger)
+                    if lflat_path is not None:
+                        self.action.args.ccddata.header['LFLATFIL'] = (
+                            os.path.basename(lflat_path), 'lenslet flat applied')
                     Amp_chi_square, Amp_chi_square_err = scbasic.apply_flatlens(
                         Amp_chi_square,
                         Amp_chi_square_err,
