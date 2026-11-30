@@ -83,6 +83,7 @@ class Proctab:
         self.proctab["EXPTIME"].format = "10.3f"
 
     def read_proctab(self, tfil="scales.proc"):
+        
         if os.path.isfile(tfil):
             self.log.info("reading proc table file: %s", tfil)
             self.proctab = Table.read(tfil, format="ascii.fixed_width")
@@ -271,3 +272,4 @@ class Proctab:
             return False
         tab = self.proctab[self.proctab["CAMERA"] == camera]
         return mjd in set(tab["MJD"])
+

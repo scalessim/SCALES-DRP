@@ -222,6 +222,7 @@ class StartCalibSA(BasePrimitive):
             return self.action.args
 
         existing_products = {}
+
         if not self.context.clobber:
             for suffix in requested_suffixes:
                 existing_products[suffix] = scbasic.find_existing_proc_file(

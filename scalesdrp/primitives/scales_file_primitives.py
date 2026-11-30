@@ -156,7 +156,8 @@ class ingest_file(BasePrimitive):
 
         # Are we already in proctab?
         out_args.in_proctab = self.context.proctab.in_proctab(frame=ccddata)
-        if out_args.in_proctab:
+
+        if out_args.in_proctab and hasattr(self.context.proctab, "last_suffix"):
             out_args.last_suffix = self.context.proctab.last_suffix(
                 frame=ccddata)
             if len(out_args.last_suffix) > 0:
@@ -240,47 +241,6 @@ class ingest_file(BasePrimitive):
             if self._post_condition():
                 self.output = output
         return self.output
-
-    def check_if_file_can_be_processed1(self, imtype):
-        """
-        For a given image type, ensure that processing can proceed.
-
-        Based on `IMTYPE` keyword, makes a call to proctab to see if
-        pre-requisite images are present.
-
-        Returns:
-            (bool): ``True`` if processing can proceed, ``False`` if not.
-
-        """
-
-        if imtype == 'ARCLAMP':
-            # continuum bars
-            contbars_frames = self.context.proctab.search_proctab(
-                frame=self.ccddata, target_type='MCBARS', nearest=True)
-            if len(contbars_frames) > 0:
-                return True
-            else:
-                self.logger.warn("Cannot reduce ARCLAMP frame. "
-                                 "Missing master continuum bars. ")
-                return False
-
-        if imtype in ['FLATLAMP', 'TWIFLAT', 'DOMEFLAT']:
-            # bias frames
-            bias_frames = self.context.proctab.search_proctab(
-                frame=self.ccddata, target_type='MBIAS', nearest=True)
-            arc_frames = self.context.proctab.search_proctab(
-                frame=self.ccddata, target_type='MARC', nearest=True)
-            if len(bias_frames) > 0 and len(arc_frames) > 0:
-                return True
-            else:
-                self.logger.warn(f"Cannot reduce {imtype} frame.")
-                if len(bias_frames) <= 0:
-                    self.logger.warn(f"Missing master bias.")
-                if len(arc_frames) <= 0:
-                    self.logger.warn(f"Missing master arc")
-                return False
-
-        return True
 
     def check_if_file_can_be_processed(self, imtype):
         """

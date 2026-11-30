@@ -76,34 +76,49 @@ class Scales_pipeline(BasePipeline):
     def action_planner(self, action, context):
         try:
             self.context.pipeline_logger.info(
-                "******* FILE TYPE DETERMINED AS %s" % action.args.imtype)
+                "******* FILE TYPE DETERMINED AS %s"
+                % action.args.imtype
+            )
+
         except (AttributeError, TypeError, ValueError):
-            self.context.pipeline_logger.warn(
+            self.context.pipeline_logger.warning(
                 "******* FILE TYPE is NOT determined. "
-                "No processing is possible.")
+                "No processing is possible."
+            )
             return False
 
         camera = action.args.ccddata.header['CAMERA'].upper()
-        self.context.pipeline_logger.info("******* Observing MODE is %s " % camera)
-        if action.args.in_proctab:
-            if len(action.args.last_suffix) > 0:
-                self.context.pipeline_logger.warn(
-                    "Already processed (already in proctab up to %s)" %
-                    action.args.last_suffix)
-            else:
-                self.context.pipeline_logger.warn(
-                    "Already processed (already in proctab)")
-        if action.args.in_proctab and not context.config.instrument.clobber:
-            self.context.pipeline_logger.warn("Pushing noop to queue")
-            context.push_event("noop", action.args)
 
-        elif "OBJECT" in action.args.imtype:
+        self.context.pipeline_logger.info(
+            "******* Observing MODE is %s " % camera
+        )
+
+        if action.args.in_proctab:
+            self.context.pipeline_logger.info(
+                "File already in proctab. "
+                "Checking requested science products."
+            )
+
+        # Process OBJECT frames regardless of their
+        # presence in the processing table.
+        if "OBJECT" in action.args.imtype:
+
             object_args = action.args
             object_args.new_type = "MOBJ"
-            object_args.min_files = \
-            context.config.instrument.object_min_nframes
-            object_args.in_directory = "redux"
+            #object_args.min_files = (
+            #    context.config.instrument.object_min_nframes
+            #)
+            object_args.in_directory = (
+                context.config.instrument.output_directory
+            )
+
+            self.context.pipeline_logger.info(
+                "Pushing process_object event for %s",
+                action.args.name
+            )
+
             context.push_event("process_object", object_args)
+
         return True
 
 

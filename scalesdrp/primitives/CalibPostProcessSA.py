@@ -638,6 +638,7 @@ class CalibPostProcessSA(BasePrimitive):
                         gain = self.context.gain_img_slow
 
                 rn_output_path = os.path.join(calib_dir,rn_filename)
+                
                 if rn_method == "brandt":
                     rn, cds_noise, n_good, bad_rn, header = (
                         rn_create.readnoise_brandt_from_dark_ramps(
@@ -678,7 +679,6 @@ class CalibPostProcessSA(BasePrimitive):
                     dpi=200,
                     show=False)
                 self.logger.info(f"Read-noise calibration saved to {rn_output_path}")
-
 
         #----------------------------------------------------------------------------------------------
         # skip_mcal_generation = True (with clobber = False): don't build the *_mcalunit.fits
