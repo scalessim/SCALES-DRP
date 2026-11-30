@@ -540,10 +540,15 @@ class ProcessMonochrom(BasePrimitive):
         return ims_sub
 
     def monochrom_bksub_sing(self,im,meanim):
-        #meanim: a MonoBackground (mono_bkg_method = 'trace_fit') or the mean master
-        #(legacy 'global_mean': scaled by the ratio of the image means)
+        #meanim: a MonoBackground (mono_bkg_method = 'trace_fit'), or the mean master
+        #(legacy 'global_mean', scaled by the ratio of the image means) or the median
+        #master ('global_median', scaled by the ratio of the image medians, which the
+        #master's own spots barely move; self.bkg_scale_stat = 'median')
         if isinstance(meanim, MonoBackground):
             return meanim.subtract(im)
+        if getattr(self, 'bkg_scale_stat', 'mean') == 'median':
+            bkg = meanim*np.nanmedian(im)/np.nanmedian(meanim)
+            return im - bkg
         im_mean = np.nanmean(im)
         bkg = meanim*im_mean/np.nanmean(meanim)
         im_sub = im - bkg
@@ -5581,9 +5586,12 @@ class ProcessMonochrom(BasePrimitive):
                 self.set_lamlimits(scmode)
 
                 #background model, from the masters left after the wavelength cuts
-                #('trace_fit'), or the mean of all the mode's masters ('global_mean')
+                #('trace_fit'), or the mean ('global_mean') or median ('global_median')
+                #of all the mode's masters
                 bkg_method = str(getattr(self.config.instrument, 'mono_bkg_method',
                                          'trace_fit') or 'trace_fit').strip().strip("'\"")
+                #statistic that scales a global background to each master (monochrom_bksub_sing)
+                self.bkg_scale_stat = 'median' if bkg_method == 'global_median' else 'mean'
                 if bkg_method == 'trace_fit':
                     trace_frac = float(getattr(self.config.instrument,
                                                'mono_bkg_trace_frac', 0.3) or 0.3)
@@ -5597,9 +5605,20 @@ class ProcessMonochrom(BasePrimitive):
                 elif bkg_method == 'global_mean':
                     self.logger.info(f"{scmode}: background = mean of all the mode's "
                                      "masters, scaled by the image means (global_mean)")
+                elif bkg_method == 'global_median':
+                    #per-pixel median of every master of the mode (before the wavelength
+                    #cuts, like global_mean): each pixel is lit by a spot in only a few
+                    #masters, so the median drops the spot light; read in blocks of rows
+                    #and divided by the detector flat if mono_apply_det_flat = True
+                    self.logger.info(f"{scmode}: background = median of all "
+                                     f"{len(imnames_all)} of the mode's masters, scaled by "
+                                     "the image medians (global_median)")
+                    mean = MonoBackground.median_template(imnames_all, logger=self.logger,
+                                                          flat=self.det_flat)
+                    write_debug(scmode+'_bkg_median.fits', mean)
                 else:
-                    raise ValueError(f"mono_bkg_method must be 'trace_fit' or "
-                                     f"'global_mean', got {bkg_method!r}")
+                    raise ValueError(f"mono_bkg_method must be 'trace_fit', 'global_mean' "
+                                     f"or 'global_median', got {bkg_method!r}")
 
 
                 """
