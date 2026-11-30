@@ -11,6 +11,7 @@ from scalesdrp.core.scales_proctab import Proctab
 from scalesdrp.core.scales_pkg_resources import get_resource_path
 from scalesdrp.core.matplot_plotting import mpl_plot, mpl_clear
 import scalesdrp.primitives.scales_basic as scbasic
+import scalesdrp.primitives.qc as qc
 import pandas as pd
 import numpy as np
 import pickle
@@ -518,8 +519,10 @@ class StartCalibSA(BasePrimitive):
             logger=self.logger)
         self.action.args.ccddata.header['HISTORY'] = f'Ramp fit gain: {gain_desc}'
         chisq = None
+        good_read_mask = final_reset = None     # for the QC cards
         sci_im_full_original = self.action.args.ccddata.data
-        
+        n_reads = 1 if sci_im_full_original.ndim == 2 else sci_im_full_original.shape[0]
+
         if sci_im_full_original.ndim ==2:
             final_slope = sci_im_full_original
             uncert = scbasic.estimate_uncert_single_read(
@@ -678,6 +681,28 @@ class StartCalibSA(BasePrimitive):
             self.action.args.ccddata.chisq = chisq.astype(np.float32)
         else:
             self.action.args.ccddata.chisq = None
+
+        # L1 ramp-fit QC cards (RQ*, QCFLAG; section D of QC_indicators_proposal.md)
+        try:
+            rq_cards, rq_failed, rq_warned = qc.ramp_qc(
+                final_ramp, n_reads=n_reads, chisq=chisq,
+                info=scbasic.RAMP_FIT_LAST_INFO if n_reads > 1 else None,
+                dq=quality_map,
+                n_good_reads=(good_read_mask.sum(axis=0)
+                              if good_read_mask is not None else None),
+                pedestal=final_reset,
+                sat_applied=bool(self.config.instrument.apply_sat_mask) and n_reads > 1,
+                bpm_applied=bool(self.config.instrument.apply_bpm),
+                lin_applied=(bool(self.config.instrument.do_linearity) and n_reads > 1),
+                bpm=master_bpm)
+            qc.set_cards(self.action.args.ccddata.header, rq_cards)
+            self.logger.info(
+                f"L1 QC: {rq_cards['QCFLAG'][0]}"
+                + (f", failed {rq_failed}" if rq_failed else "")
+                + (f", warnings {rq_warned}" if rq_warned else ""))
+        except Exception as e:
+            self.logger.warning(f"L1 QC cards not written: {e}")
+            self.action.args.ccddata.header['QCFLAG'] = ('BAD', 'QC failed to run')
 
         if do_l1 and (self.context.clobber or existing_products.get("_L1") is None):
 

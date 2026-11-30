@@ -3611,6 +3611,7 @@ class ProcessMonochrom(BasePrimitive):
                 modims.append(modim)
                 resims.append(im_cal-modim)
 
+        self._qc_nfail = nfail      # QC (QGFAILF)
         if nfail:
             self.logger.warning(f"{nfail} Gaussian spot fits failed and were left NaN")
         if full_images:
@@ -5829,6 +5830,7 @@ class ProcessMonochrom(BasePrimitive):
 
 
                 #spot model residuals (Gaussian fits, and the A&K ePSFs when built), all modes
+                qc_steps_failed, sres, wloo = [], None, None     # QC (section A)
                 try:
                     self.logger.info("measuring spot model residuals")
                     sres = self.spot_residuals(spotim_arr, modim_arr, posarr, np.array(fitarr), lams,
@@ -5836,6 +5838,7 @@ class ProcessMonochrom(BasePrimitive):
                     self.write_spot_residuals(sres, lams, scmode, output_dir, plot_dir)
                 except Exception as e:
                     self.logger.warning(f"spot residual diagnostics failed: {e}")
+                    qc_steps_failed.append('spot_residuals')
 
                 if scmode.split('-')[0] == 'LowRes':
                     #lams_interp = lams
@@ -5870,6 +5873,7 @@ class ProcessMonochrom(BasePrimitive):
                         f"P90 {wc['QWAVP90'][0]:.3f} px, across trace {wc['QWAVXRM'][0]:.3f} px")
                 except Exception as e:
                     self.logger.warning(f"QC wavelength interpolation test failed: {e}")
+                    qc_steps_failed.append('wavelength_loo')
 
                 self.logger.info("making chi2 rectmat")
                 #OPT and chi2 rectmats from the spot crops (make_posarr's boxes, same values as
@@ -6054,6 +6058,33 @@ class ProcessMonochrom(BasePrimitive):
                                      lams_interp, scmode, scmode+opt_tag+'_rectmat'+sfx+'.npz',
                                      'horne_model')
                 del mflux
+
+                #QC summary for this mode (section A of QC_indicators_proposal.md), merged
+                #into {scmode}_calib_qc.fits; start_scales_rmat_shift reads its QCFLAG
+                try:
+                    lv = locals()
+                    if lv.get('ank_rmat') is not None:
+                        qc_rmat, qc_rname = lv['ank_rmat'], scmode+'_AnK_OPT_intp_rectmat.npz'
+                    else:
+                        qc_rmat, qc_rname = OPT_rmat_interpd, scmode+'_OPT_intp_rectmat.npz'
+                    mq_cards, mq_failed, mq_warned = qc.mono_qc(
+                        lams=lams, fitarr=np.array(fitarr), posarr=np.array(posarr),
+                        band=(self.lmin, self.lmax),
+                        n_gfail=getattr(self, '_qc_nfail', None), res=lv.get('res'),
+                        sres=sres, wloo_cards=wloo['cards'] if wloo else None,
+                        sinfo=lv.get('sinfo') if scmode.startswith('LowRes') else None,
+                        filled_set=lv.get('filled_set') if scmode.startswith('LowRes') else None,
+                        rmat=qc_rmat, rmat_name=qc_rname, steps_failed=qc_steps_failed)
+                    qc.update_qc_file(os.path.join(output_dir, scmode+'_calib_qc.fits'),
+                                      mq_cards, ifsmode=scmode)
+                    self.logger.info(
+                        f"Calibration QC ({scmode}): {mq_cards['QCFLAG'][0]}"
+                        + (f", failed {mq_failed}" if mq_failed else "")
+                        + (f", warnings {mq_warned}" if mq_warned else ""))
+                except Exception as e:
+                    self.logger.warning(f"calibration QC summary failed: {e}")
+                    qc.update_qc_file(os.path.join(output_dir, scmode+'_calib_qc.fits'),
+                                      {'QCFLAG': ('BAD', 'QC failed to run')}, ifsmode=scmode)
 
             log_string = ProcessMonochrom.__module__
             self.logger.info(log_string)

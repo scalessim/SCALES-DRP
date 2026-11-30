@@ -2,6 +2,7 @@ from keckdrpframework.primitives.base_primitive import BasePrimitive
 from scalesdrp.primitives.scales_file_primitives import scales_fits_writer
 import scalesdrp.primitives.fitramp as fitramp
 import scalesdrp.primitives.scales_basic as scbasic
+import scalesdrp.primitives.qc as qc
 import numpy as np
 from astropy.io import fits
 import time
@@ -215,6 +216,10 @@ class RampFit(BasePrimitive):
                                     f"Existing L1 file could not be used: {l1_path}. "
                                     f"Reason: {e}. Reprocessing from raw file.")
             
+            # for the QC cards (section D of QC_indicators_proposal.md)
+            quality_map = good_read_mask = final_reset = chisq = None
+            n_reads = 1 if sci_im_full_original.ndim == 2 else sci_im_full_original.shape[0]
+
             if sci_im_full_original.ndim ==2:
                 final_slope = sci_im_full_original
                 uncert = scbasic.estimate_uncert_single_read(
@@ -300,7 +305,29 @@ class RampFit(BasePrimitive):
 
             self.action.args.ccddata.data = final_ramp
             self.action.args.ccddata.uncertainty = final_uncert
-            
+
+            # L1 ramp-fit QC cards (RQ*, QCFLAG)
+            try:
+                rq_cards, rq_failed, rq_warned = qc.ramp_qc(
+                    final_ramp, n_reads=n_reads, chisq=chisq,
+                    info=scbasic.RAMP_FIT_LAST_INFO if n_reads > 1 else None,
+                    dq=quality_map,
+                    n_good_reads=(good_read_mask.sum(axis=0)
+                                  if good_read_mask is not None else None),
+                    pedestal=final_reset,
+                    sat_applied=bool(self.config.instrument.apply_sat_mask) and n_reads > 1,
+                    bpm_applied=bool(self.config.instrument.apply_bpm),
+                    lin_applied=getattr(self.config.instrument, 'do_linearity', None),
+                    bpm=master_bpm)
+                qc.set_cards(self.action.args.ccddata.header, rq_cards)
+                self.logger.info(
+                    f"L1 QC: {rq_cards['QCFLAG'][0]}"
+                    + (f", failed {rq_failed}" if rq_failed else "")
+                    + (f", warnings {rq_warned}" if rq_warned else ""))
+            except Exception as e:
+                self.logger.warning(f"L1 QC cards not written: {e}")
+                self.action.args.ccddata.header['QCFLAG'] = ('BAD', 'QC failed to run')
+
             log_string = RampFit.__module__
             self.action.args.ccddata.header['HISTORY'] = log_string
             self.logger.info(log_string)
