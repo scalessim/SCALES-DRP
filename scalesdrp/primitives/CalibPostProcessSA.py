@@ -435,7 +435,7 @@ class CalibPostProcessSA(BasePrimitive):
 
                 bpm_header["NBADPIX"] = (int(np.sum(combined_bpm)),"Total flagged pixels")
                 bpm_header["BADFRAC"] = (float(np.mean(combined_bpm)),"Fraction of flagged pixels")
-                bpm_output_path = os.path.join(calib_dir,"bpm_IFS_cd6.fits")
+                bpm_output_path = os.path.join(calib_dir,self.config.instrument.bpm_ifs)
                 #fits.PrimaryHDU(data=combined_bpm.astype(np.uint16),header=bpm_header,).writeto(bpm_output_path,overwrite=True)
                 fits.HDUList([
                     fits.PrimaryHDU(
@@ -445,7 +445,7 @@ class CalibPostProcessSA(BasePrimitive):
                         data=combined_dq.astype(np.uint16),
                         name="DQ"),]).writeto(bpm_output_path,overwrite=True)
 
-                rmat_output_path = os.path.join(calib_dir,self.config.instrument.bpm_ifs)
+                rmat_output_path = os.path.join(calib_dir,self.config.instrument.bpmat_ifs)
                 rmat = bpm_create.bpm_correction(combined_bpm)
                 sparse.save_npz(rmat_output_path,rmat)
 
@@ -523,7 +523,7 @@ class CalibPostProcessSA(BasePrimitive):
 
                 bpm_header["NBADPIX"] = (int(np.sum(combined_bpm)),"Total flagged pixels")
                 bpm_header["BADFRAC"] = (float(np.mean(combined_bpm)),"Fraction of flagged pixels")
-                bpm_output_path = os.path.join(calib_dir,"bpm_img_cd6.fits")
+                bpm_output_path = os.path.join(calib_dir,self.config.instrument.bpm_img)
                 #fits.PrimaryHDU(data=combined_bpm.astype(np.uint16),header=bpm_header,).writeto(bpm_output_path,overwrite=True)
                 fits.HDUList([
                     fits.PrimaryHDU(
@@ -533,7 +533,7 @@ class CalibPostProcessSA(BasePrimitive):
                         data=combined_dq.astype(np.uint16),
                         name="DQ"),]).writeto(bpm_output_path,overwrite=True)
 
-                rmat_output_path = os.path.join(calib_dir,self.config.instrument.bpm_img)
+                rmat_output_path = os.path.join(calib_dir,self.config.instrument.bpmat_img)
                 rmat = bpm_create.bpm_correction(combined_bpm)
                 sparse.save_npz(rmat_output_path,rmat)
                 os.makedirs(plot_dir, exist_ok=True)
