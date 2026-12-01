@@ -554,8 +554,28 @@ def mask_jumps(diffs, Cov, sig, threshold_oneomit=20.25,
     # likelihoods and chi squared; getting the covariance matrix
     # reasonably close to correct is important.
     
-    countrateguess = np.median(d, axis=0)[np.newaxis, :]
-    countrateguess *= countrateguess > 0
+    #countrateguess = np.median(d, axis=0)[np.newaxis, :]
+    #countrateguess *= countrateguess > 0
+
+    # Estimate count rate from valid differences only.
+    valid = (
+        np.asarray(diffs2use, dtype=bool)
+        & np.isfinite(d)
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+
+        countrateguess = np.nanmedian(
+            np.where(valid, d, np.nan),
+            axis=0
+        )
+
+    countrateguess = np.where(
+        np.isfinite(countrateguess),
+        np.maximum(countrateguess, 0.0),
+        0.0
+    )[None, :]
 
     # boolean arrays to be used later
     recheck = np.ones(d.shape[1]) == 1
