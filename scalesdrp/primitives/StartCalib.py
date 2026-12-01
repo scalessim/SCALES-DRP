@@ -11,6 +11,7 @@ from scalesdrp.core.scales_proctab import Proctab
 from scalesdrp.core.scales_pkg_resources import get_resource_path
 from scalesdrp.core.matplot_plotting import mpl_plot, mpl_clear
 import scalesdrp.primitives.scales_basic as scbasic
+import scalesdrp.primitives.qc as qc
 import pandas as pd
 import numpy as np
 import pickle
@@ -349,7 +350,9 @@ class StartCalib(BasePrimitive):
             logger=self.logger)
         self.action.args.ccddata.header['HISTORY'] = f'Ramp fit gain: {gain_desc}'
         chisq = None
+        good_read_mask = final_reset = None     # for the QC cards
         sci_im_full_original = self.action.args.ccddata.data
+        n_reads = 1 if sci_im_full_original.ndim == 2 else sci_im_full_original.shape[0]
 
         if sci_im_full_original.ndim ==2:
             final_slope = sci_im_full_original
@@ -411,6 +414,17 @@ class StartCalib(BasePrimitive):
             self.action.args.ccddata.header['HISTORY'] =(f'Readnoise map applied using {os.path.basename(readnoise)}')
             self.action.args.ccddata.chisq = chisq
 
+            final_slope, corrected_mask = (
+                scbasic.correct_failed_slope_pixels(
+                final_slope,
+                uncert,
+                chisq,
+                failed_mask=scbasic.RAMP_FIT_LAST_INFO.get("failed_mask"),
+                min_neighbors=3,
+                max_radius=3,
+                border=4,
+                print_summary=True))
+
         if self.config.instrument.apply_bpm == True:
             final_ramp1 = rmat1*np.matrix(final_slope.flatten().reshape([np.prod(final_slope.shape),1]))
             final_ramp = np.array(final_ramp1).reshape(final_slope.shape)
@@ -463,6 +477,71 @@ class StartCalib(BasePrimitive):
             self.action.args.ccddata.chisq = chisq.astype(np.float32)
         else:
             self.action.args.ccddata.chisq = None
+
+        try:
+            rq_cards, rq_failed, rq_warned = qc.ramp_qc(
+                final_ramp, n_reads=n_reads, chisq=chisq,
+                info=scbasic.RAMP_FIT_LAST_INFO if n_reads > 1 else None,
+                dq=quality_map,
+                n_good_reads=(good_read_mask.sum(axis=0)
+                              if good_read_mask is not None else None),
+                pedestal=final_reset,
+                sat_applied=bool(self.config.instrument.apply_sat_mask) and n_reads > 1,
+                bpm_applied=bool(self.config.instrument.apply_bpm),
+                lin_applied=(bool(self.config.instrument.do_linearity) and n_reads > 1),
+                bpm=master_bpm)
+            qc.set_cards(self.action.args.ccddata.header, rq_cards)
+            self.logger.info(
+                f"L1 QC: {rq_cards['QCFLAG'][0]}"
+                + (f", failed {rq_failed}" if rq_failed else "")
+                + (f", warnings {rq_warned}" if rq_warned else ""))
+
+        except Exception as e:
+            self.logger.warning(f"L1 QC cards not written: {e}")
+            self.action.args.ccddata.header['QCFLAG'] = ('BAD', 'QC failed to run')
+
+        # Single-fit recovery diagnostics (before interpolation).
+        # RF-03/RF-04 scientific verification is performed independently.
+        if n_reads > 1:
+            try:
+                info = scbasic.RAMP_FIT_LAST_INFO
+                shape = final_ramp.shape
+                active = np.zeros(shape, dtype=bool)
+                active[4:-4, 4:-4] = True
+                n_active = int(active.sum())
+                if not n_active:
+                    raise ValueError("No active detector pixels")
+
+                def diagnostic_mask(key):
+                    mask = np.asarray(info[key], dtype=bool)
+                    if mask.shape != shape:
+                        raise ValueError(f"Invalid diagnostic shape: {key}")
+                    return mask
+
+                failed = diagnostic_mask("failed_mask")
+                no_pairs = diagnostic_mask("no_valid_pairs")
+                emptied = diagnostic_mask("jump_emptied")
+                jump_failed = diagnostic_mask("jump_failed")
+                n_failed = int(np.count_nonzero(active & failed))
+                n_no_pairs = int(np.count_nonzero(active & no_pairs))
+                n_with_pairs = int(np.count_nonzero(active & failed & ~no_pairs))
+                n_corrected = int(np.count_nonzero(active & failed & corrected_mask))
+                recovery_cards = {
+                    "RQNACT": (n_active, "Active pixels, excluding reference border"),
+                    "RQNFIT": (n_active - n_failed, "Successful original ramp fits"),
+                    "RQFITFR": (1.0 - n_failed / n_active, "Successful original fit fraction"),
+                    "RQNFAIL": (n_failed, "Failed original ramp fits"),
+                    "RQFAILFR": (n_failed / n_active, "Failed original fit fraction"),
+                    "RQNNPAIR": (n_no_pairs, "Pixels without valid input read pairs"),
+                    "RQFPAIR": (n_with_pairs, "Failed fits despite valid input pairs"),
+                    "RQJEMPTY": (int(np.count_nonzero(active & emptied)), "Pixels with all pairs rejected by jumps"),
+                    "RQJFAIL": (int(np.count_nonzero(active & jump_failed)), "Pixels with jump detection exceptions"),
+                    "RQNCORR": (n_corrected, "Failed slope pixels interpolated"),
+                    "RQNCLEFT": (n_failed - n_corrected, "Failed slopes not locally interpolated"),
+                }
+                qc.set_cards(self.action.args.ccddata.header, recovery_cards)
+            except Exception as e:
+                self.logger.warning(f"Ramp recovery QC cards not written: {e}")
 
         scales_fits_writer(
             self.action.args.ccddata,
