@@ -699,7 +699,7 @@ class CalibPostProcessSA(BasePrimitive):
                             rn_data=rn_data,
                             source_header=hdrm,
                             gain=gain,
-                            skip_initial_reads=2,
+                            skip_initial_reads=int(getattr(self.config.instrument, "rn_skip_diffs", None) or 0),
                             n_channels=4,
                             ref_width=4,
                             subtract_global=self.config.instrument.rn_sub_global,
