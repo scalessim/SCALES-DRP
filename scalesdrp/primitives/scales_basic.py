@@ -2821,16 +2821,46 @@ def ramp_fit1(
                 m_ped = np.vstack([np.ones((1, n_sub), dtype=bool), m_row2[:, idx]])
                 with warnings.catch_warnings():
                     warnings.filterwarnings("ignore", category=RuntimeWarning)
+                    
                     res = fitramp.fit_ramps(
                         d_ped, C_ped, sig_e[idx], diffs2use=m_ped,
                         countrateguess=np.clip(seed[idx] * ge, 0.0, None),
                         resetval=resetval[idx] * ge,
                         resetsig=resetsig[idx] * ge,
-                        rescale=True)
+                        rescale=True,
+                        return_weights=return_covariance_info)
                 row_slope[idx] = res.countrate / ge
                 row_ped[idx] = res.pedestal / ge
                 row_uncert[idx] = res.uncert / ge
                 row_chisq[idx] = res.chisq
+
+                if return_covariance_info:
+
+                    # Convert normalized difference weights into
+                    # effective weights on individual detector reads.
+                    w = np.asarray(
+                        res.weights,
+                        dtype=np.float64)
+                    w_read = np.zeros_like(w)
+
+                    # Contribution from the first normalized read.
+                    w_read[0] = w[0] / t0
+
+                    # Contributions from consecutive read differences.
+                    w_read[:-1] -= w[1:] / dtk
+                    w_read[1:] += w[1:] / dtk
+
+                    # The reset prior is derived from read0.
+                    # Include its contribution to the same measurement.
+                    w_read[0] += res.reset_weight
+
+                    # Save the effective weights.
+                    #read_weights[:, i, idx] = w_read
+                    read_weights[:, i, :][:, idx] = w_read
+                    # Save the photon-noise covariance seed in DN/s.
+                    covariance_seed[i, idx] = np.clip(
+                        seed[idx], 0.0, None)
+
             except Exception:
                 n_exc['final'] += 1
 
@@ -2938,6 +2968,7 @@ def ramp_fit(
     JUMP_THRESH_TWOOMIT=23.8,
     group_dq=None,
     gain=1.0,
+    return_covariance_info=False,
 ):
     """
     Fit detector ramps and return slope, uncertainty, chi-square,
@@ -3340,6 +3371,19 @@ def ramp_fit(
     jump_failed = np.zeros((H,W), dtype=bool)
     jump_assessed = np.zeros((H,W), dtype=np.int32)
     n_final_pairs = np.zeros((H,W), dtype=np.int32)
+    
+    # Optional RF04 covariance diagnostics.
+    if return_covariance_info:
+
+        read_weights = np.full(
+            (N, H, W),
+            np.nan,
+            dtype=np.float64)
+
+        covariance_seed = np.full(
+            (H, W),
+            np.nan,
+            dtype=np.float64)
     slope.fill(0.0)
     ped.fill(0.0)
     uncert.fill(1e30)
@@ -3463,13 +3507,58 @@ def ramp_fit(
                         countrateguess=np.clip(seed[idx] * ge, 0.0, None),
                         resetval=resetval[idx] * ge,
                         resetsig=resetsig[idx] * ge,
-                        rescale=True)
+                        rescale=True,
+                        return_weights=return_covariance_info)
                 row_slope[idx] = res.countrate / ge
                 row_ped[idx] = res.pedestal / ge
                 row_uncert[idx] = res.uncert / ge
                 row_chisq[idx] = res.chisq
+                if return_covariance_info:
+                    if res.weights is None:
+                        raise RuntimeError(
+                            "fitramp did not return slope weights.")
+                    if res.reset_weight is None:
+                        raise RuntimeError(
+                            "fitramp did not return reset weights.")
+                    w = np.asarray(
+                        res.weights,
+                        dtype=np.float64)
+                    reset_w = np.asarray(
+                        res.reset_weight,
+                        dtype=np.float64)
+
+                    if w.shape != (N, n_sub):
+                        raise ValueError(
+                            f"Unexpected weight shape: {w.shape}; "
+                            f"expected {(N, n_sub)}")
+                    w_read = np.zeros_like(w)
+
+                    # First normalized read.
+                    w_read[0] = w[0] / t0
+
+                    # Consecutive read differences.
+                    w_read[:-1] -= w[1:] / dtk
+                    w_read[1:] += w[1:] / dtk
+
+                    # Reset prior derived from read0.
+                    w_read[0] += reset_w
+
+                    # Store weights using explicit row indexing.
+                    read_weights[:, i, :][:, idx] = w_read
+
+                    covariance_seed[i, idx] = np.maximum(
+                        seed[idx],0.0)
+
             except Exception:
                 n_exc['final'] += 1
+                if return_covariance_info:
+                    import traceback
+                    print(
+                        f"Final fit or covariance diagnostic "
+                        f"failed at row {i}: {e}",
+                        flush=True)
+                    traceback.print_exc()
+                    raise
 
         # ------------------------------------------------------------
         # 4) OLS fallback where the final fit is missing or non-finite.
@@ -3503,6 +3592,22 @@ def ramp_fit(
             ols_mask[i,c] = True
             dof_map[i,c] = ols_valid.sum(axis=0)[ok] - 2
 
+            if return_covariance_info:
+                # Effective weights for the unweighted OLS slope.
+                n_ols_reads = ols_valid.sum(axis=0)
+                t_mean = (np.sum(np.where(ols_valid,t[:, None],0.0),axis=0) / n_ols_reads)
+                t_centered = np.where(ols_valid,t[:, None] - t_mean[None, :],0.0)
+                denominator = np.sum(
+                    t_centered**2,axis=0)
+                with np.errstate(
+                    divide="ignore",
+                    invalid="ignore"):
+                    w_ols = (
+                        t_centered/ denominator[None, :])
+                #read_weights[:, i, c] = w_ols[:, ok]
+                read_weights[:, i, :][:, c] = w_ols[:, ok]
+                covariance_seed[i, c] = np.maximum(ols_row[ok],0.0)
+
         failed = (~np.isfinite(row_slope) | ~np.isfinite(row_uncert)
                   | (row_uncert <= 0) | (usable_final < 1))
         failed_mask[i] = failed
@@ -3511,7 +3616,9 @@ def ramp_fit(
         row_uncert[failed] = 1e30
         row_chisq[failed | ~np.isfinite(row_chisq) | (row_chisq < 0)] = -1.0
         dof_map[i,failed] = 0
-
+        if return_covariance_info:
+            read_weights[:, i, failed] = np.nan
+            covariance_seed[i, failed] = np.nan
         # ------------------------------------------------------------
         # Save row
         # ------------------------------------------------------------
@@ -3559,6 +3666,13 @@ def ramp_fit(
         jump_assessed=jump_assessed, invalid_gain_mask=invalid_gain,
         invalid_noise_mask=invalid_noise,
         chi_valid=~(failed_mask | ols_mask) & (dof_map > 0) & (chisq >= 0))
+    
+    if return_covariance_info:
+        RAMP_FIT_LAST_INFO.update(
+            read_weights=read_weights,
+            covariance_seed=covariance_seed,
+            read_times=t.copy(),
+            covariance_info_available=True)
     if any(n_exc.values()):
         warnings.warn(f"ramp_fit: fitramp exceptions by stage: {n_exc}", RuntimeWarning)
 
@@ -3584,162 +3698,6 @@ def ramp_fit(
         chisq
     )
 
-
-
-def correct_failed_slope_pixels(
-    slope,
-    uncert,
-    chisq,
-    *,
-    failed_mask=None,
-    min_neighbors=3,
-    max_radius=3,
-    border=4,
-    failed_uncert=1e30,
-    print_summary=True,
-):
-    """
-    Replace failed ramp-fit slopes with the median
-    of neighbouring successfully fitted pixels.
-
-    This correction is independent of master BPM
-    creation and master BPM correction.
-
-    The uncertainty and chi-square maps are not modified.
-
-    Returns
-    -------
-    corrected_slope : ndarray
-        Corrected 2D slope image.
-
-    corrected_mask : ndarray
-        Boolean map of successfully interpolated pixels.
-    """
-
-    slope = np.asarray(slope, dtype=float)
-    uncert = np.asarray(uncert, dtype=float)
-    chisq = np.asarray(chisq, dtype=float)
-
-    if slope.ndim != 2:
-        raise ValueError("Slope image must be 2D.")
-
-    if uncert.shape != slope.shape:
-        raise ValueError("Uncertainty shape mismatch.")
-
-    if chisq.shape != slope.shape:
-        raise ValueError("Chi-square shape mismatch.")
-
-    H, W = slope.shape
-
-    if border < 0 or 2 * border >= min(H, W):
-        raise ValueError("Invalid detector border.")
-
-    if min_neighbors < 1 or max_radius < 1:
-        raise ValueError("Invalid interpolation parameters.")
-
-    # -----------------------------------------------
-    # 1. Identify failed ramp-fit pixels
-    # -----------------------------------------------
-
-    failed = (
-        (slope == 0.0)
-        & (chisq == -1.0)
-        & (uncert >= 0.99 * failed_uncert)
-    )
-
-    if failed_mask is not None:
-
-        failed_mask = np.asarray(
-            failed_mask, dtype=bool
-        )
-
-        if failed_mask.shape != slope.shape:
-            raise ValueError("Failed mask shape mismatch.")
-
-        failed |= failed_mask
-
-    # -----------------------------------------------
-    # 2. Define active detector area
-    # -----------------------------------------------
-
-    active = np.zeros((H, W), dtype=bool)
-
-    active[
-        border:H-border,
-        border:W-border
-    ] = True
-
-    failed &= active
-
-    # -----------------------------------------------
-    # 3. Identify valid neighbouring pixels
-    # -----------------------------------------------
-
-    valid = (
-        active
-        & ~failed
-        & np.isfinite(slope)
-        & np.isfinite(uncert)
-        & (uncert > 0)
-        & (uncert < 0.99 * failed_uncert)
-    )
-
-    corrected_slope = slope.copy()
-
-    corrected_mask = np.zeros(
-        slope.shape, dtype=bool
-    )
-
-    # -----------------------------------------------
-    # 4. Replace failed slopes
-    # -----------------------------------------------
-
-    yy, xx = np.where(failed)
-
-    for y, x in zip(yy, xx):
-
-        for radius in range(1, max_radius + 1):
-
-            y0 = max(border, y - radius)
-            y1 = min(H - border, y + radius + 1)
-
-            x0 = max(border, x - radius)
-            x1 = min(W - border, x + radius + 1)
-
-            local_valid = valid[y0:y1, x0:x1]
-
-            if local_valid.sum() < min_neighbors:
-                continue
-
-            local_slope = slope[y0:y1, x0:x1]
-
-            corrected_slope[y, x] = np.median(
-                local_slope[local_valid]
-            )
-
-            corrected_mask[y, x] = True
-
-            break
-
-    # -----------------------------------------------
-    # 5. Print summary
-    # -----------------------------------------------
-
-    if print_summary:
-
-        n_failed = np.count_nonzero(failed)
-        n_corrected = np.count_nonzero(corrected_mask)
-        n_remaining = n_failed - n_corrected
-
-        print("\n===== FAILED SLOPE CORRECTION =====")
-
-        print(f"Failed pixels    : {n_failed:,}")
-        print(f"Corrected pixels : {n_corrected:,}")
-        print(f"Remaining pixels : {n_remaining:,}")
-
-        print("===================================")
-
-    return corrected_slope, corrected_mask
 ##################################################################################
 
 import time
@@ -8209,4 +8167,5 @@ def plot_extracted_cube_diagnostic(
     if not show:
         plt.close(fig)
     return fig, axes, info
+
 
