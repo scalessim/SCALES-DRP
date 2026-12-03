@@ -160,6 +160,52 @@ class CalibPostProcessSA(BasePrimitive):
                     sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
                 lin_output_path = os.path.join(calib_dir,lin_filename)
 
+                prediction = linearity_create.estimate_optimal_minimum_reads(
+                lin_data,
+                sat_map,
+                bad_pixel_map=master_bpm,
+                skip_initial_reads=2,
+                n_pedestal_reads=2,
+                saturation_fraction=0.95,
+                minimum_valid_ramps=self.config.instrument.min_lin_files,
+                polynomial_terms=(2, 3, 4),
+                target_success_fraction=0.99999,
+                border=4,
+                block_rows=16,
+                show=False,
+                output_plot=os.path.join(
+                plot_dir,"minimum_reads_diagnostics.png",),)
+
+                recommended_min_reads = prediction[
+                    "recommended_min_reads"]
+
+                self.logger.info(
+                    f"Recommended minimum reads per ramp: "
+                    f"{recommended_min_reads}")
+
+                self.logger.info(
+                    f"User-configured minimum reads per ramp: "
+                    f"{self.config.instrument.min_lin_reads}")
+
+                if not prediction["target_met"]:
+
+                    self.logger.warning(
+                        "No candidate minimum-read threshold meets "
+                        "the requested preparation eligibility target.")
+
+                elif self.config.instrument.min_lin_reads > recommended_min_reads:
+
+                    self.logger.warning(
+                        "Configured minimum reads exceeds the "
+                        "recommended threshold. Some otherwise usable "
+                        "calibration pixels may be rejected.")
+
+                self.logger.info(
+                    f"Proceeding with user-configured minimum reads: "
+                    f"{self.config.instrument.min_lin_reads}")
+
+                del prediction
+
                 results = linearity_create.run_linearity_calibration(
                     ramps=lin_data,
                     saturation_map=sat_map,
@@ -648,29 +694,33 @@ class CalibPostProcessSA(BasePrimitive):
                             interpolation_kernel=3,
                             logger=self.logger))
                 else:
-                    rn, cds_noise, n_good, bad_rn, header = (
-                        rn_create.readnoise_from_cds_dark_exposures(
-                            rn_data,
+                    rn_dn, cds_noise_dn, n_good, bad_rn, header = (
+                        rn_create.readnoise_from_full_dark_ramps(
+                            rn_data=rn_data,
                             source_header=hdrm,
-                            gain=1,
-                            read0=1,
-                            read1=2,
+                            gain=gain,
+                            skip_initial_reads=2,
+                            n_channels=4,
+                            ref_width=4,
                             subtract_global=self.config.instrument.rn_sub_global,
                             subtract_amp=self.config.instrument.rn_sub_amp,
                             subtract_row=self.config.instrument.rn_sub_row,
-                            method="pair_diff",
-                            min_good=self.config.instrument.min_rn_reads,
-                            interpolation_kernel=3))
+                            exclude_ref_pixels=False,
+                            initial_readnoise=None,
+                            dark_current=None,
+                            clip_sigma=float(getattr(self.config.instrument, "rn_clip_sigma", None) or 10.0),
+                            min_good_fraction=0.8,
+                            min_good=self.config.instrument.min_rn_reads))
 
-                hdul = fits.HDUList([fits.PrimaryHDU(data=rn.astype(np.float32),header=header,),
-                    fits.ImageHDU(data=cds_noise.astype(np.float32),name="CDS_NOISE_DN",),
+                hdul = fits.HDUList([fits.PrimaryHDU(data=rn_dn.astype(np.float32),header=header,),
+                    fits.ImageHDU(data=cds_noise_dn.astype(np.float32),name="CDS_NOISE_DN",),
                     fits.ImageHDU(data=n_good.astype(np.int32),name="N_GOOD",),
                     fits.ImageHDU(data=bad_rn.astype(np.uint8),name="BAD_RN",),])
 
                 hdul.writeto(rn_output_path, overwrite=True)
                 rn_plot_path = rn_create.plot_readnoise_diagnostics(
-                    rn=rn,
-                    cds_noise=cds_noise,
+                    rn=rn_dn,
+                    cds_noise=cds_noise_dn,
                     n_good=n_good,
                     bad_rn=bad_rn,
                     output_dir=plot_dir,
