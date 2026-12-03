@@ -270,17 +270,6 @@ class RampFit(BasePrimitive):
                         group_dq = None,
                         gain = gain)      # slope, uncert in DN/s; reset in DN
 
-                final_slope, corrected_mask = (
-                    scbasic.correct_failed_slope_pixels(
-                    final_slope,
-                    uncert,
-                    chisq,
-                    failed_mask=scbasic.RAMP_FIT_LAST_INFO.get("failed_mask"),
-                    min_neighbors=3,
-                    max_radius=3,
-                    border=4,
-                    print_summary=True))
-
                 self.action.args.ccddata.header['HISTORY'] =(f'Readnoise map applied using {os.path.basename(readnoise)}')
                 info = scbasic.RAMP_FIT_LAST_INFO
                 self.logger.info(f"Ramp fit: OLS fallback for {100 * info.get('ols_frac', np.nan):.3f}% of pixels")
