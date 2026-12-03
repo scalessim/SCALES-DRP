@@ -562,16 +562,6 @@ class StartCalibSA(BasePrimitive):
             self.action.args.ccddata.header['HISTORY'] =(f'Readnoise map applied using {os.path.basename(readnoise)}')
             self.action.args.ccddata.chisq = chisq
 
-            final_slope, corrected_mask = (
-                scbasic.correct_failed_slope_pixels(
-                final_slope,
-                uncert,
-                chisq,
-                failed_mask=scbasic.RAMP_FIT_LAST_INFO.get("failed_mask"),
-                min_neighbors=3,
-                max_radius=3,
-                border=4,
-                print_summary=True))
         ###################### BPM ####################################
         # ============================================================
         # CREATE BPM INPUT PRODUCT
