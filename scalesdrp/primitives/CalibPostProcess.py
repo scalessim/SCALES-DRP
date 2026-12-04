@@ -211,11 +211,11 @@ class CalibPostProcess(BasePrimitive):
             imtype = str(params["imtype"]).strip().upper()
                 
             if imtype == "DARK":
-                hdrm["HISTORY"] = "Master detector DARK created"
-                hdrm["HISTORY"] = (f"Combined {n_slopes} L1 DARK slope images")
-                hdrm["HISTORY"] = (f"Master combination method: {combine_method}")
-                hdrm["HISTORY"] = ("UNCERT propagated during master combination")
-                hdrm["HISTORY"] = ("CHISQ propagated as median of contributing L1 values")
+                hdrm["MSTRDARK"] = (True, "Master detector dark created")
+                hdrm["NCOMBINE"] = (n_slopes, "Number of L1 dark slope images combined")
+                hdrm["COMBMETH"] = (combine_method, "Master combination method")
+                hdrm["UNCPROP"] = (True, "Uncertainty propagated during combination")
+                hdrm["CHIMETH"] = ("MEDIAN", "Combination method for L1 CHISQ values")
                 hdrm["HISTORY"] = dq_history
 
                 fits_writer_calib(
@@ -251,11 +251,11 @@ class CalibPostProcess(BasePrimitive):
                 self.logger.info(f"Master calibration diagnostic saved to {plot_path}")
 
             if imtype == "BIAS":
-                hdrm["HISTORY"] = "Master detector BIAS created"
-                hdrm["HISTORY"] = (f"Combined {n_slopes} L1 bias slope images")
-                hdrm["HISTORY"] = (f"Master combination method: {combine_method}")
-                hdrm["HISTORY"] = ("UNCERT propagated during master combination")
-                hdrm["HISTORY"] = ("CHISQ propagated as median of contributing L1 values")
+                hdrm["MSTRBIAS"] = (True, "Master detector bias created")
+                hdrm["NCOMBINE"] = (n_slopes, "Number of L1 dark slope images combined")
+                hdrm["COMBMETH"] = (combine_method, "Master combination method")
+                hdrm["UNCPROP"] = (True, "Uncertainty propagated during combination")
+                hdrm["CHIMETH"] = ("MEDIAN", "Combination method for L1 CHISQ values")
                 hdrm["HISTORY"] = dq_history
 
                 fits_writer_calib(
@@ -291,11 +291,11 @@ class CalibPostProcess(BasePrimitive):
                 self.logger.info(f"Master calibration diagnostic saved to {plot_path}")                    
 
             if imtype == "FLATLAMP":
-                hdrm["HISTORY"] = "Master detector flatlamp created"
-                hdrm["HISTORY"] = (f"Combined {n_slopes} L1 flatlamp slope images")
-                hdrm["HISTORY"] = (f"Master combination method: {combine_method}")
-                hdrm["HISTORY"] = ("UNCERT propagated during master combination")
-                hdrm["HISTORY"] = ("CHISQ propagated as median of contributing L1 values")
+                hdrm["MSTRBIAS"] = (True, "Master detector flat created")
+                hdrm["NCOMBINE"] = (n_slopes, "Number of L1 dark slope images combined")
+                hdrm["COMBMETH"] = (combine_method, "Master combination method")
+                hdrm["UNCPROP"] = (True, "Uncertainty propagated during combination")
+                hdrm["CHIMETH"] = ("MEDIAN", "Combination method for L1 CHISQ values")
                 hdrm["HISTORY"] = dq_history
 
                 fits_writer_calib(
@@ -335,12 +335,11 @@ class CalibPostProcess(BasePrimitive):
                 wl_val = float(monowave)
                 wl_str = f"{wl_val:.3f}".rstrip("0").rstrip(".")
                 suffix = f"_{wl_str}_mcalunit"
-                hdrm["HISTORY"] = "Master detector CALUNIT created"
-                hdrm["HISTORY"] = (f"Combined {n_slopes} L1 calunit slope images")
-                hdrm["HISTORY"] = (f"Master combination method: {combine_method}")
-                hdrm["HISTORY"] = (f"Master wavelength combined: {monowave}")
-                hdrm["HISTORY"] = ("UNCERT propagated during master combination")
-                hdrm["HISTORY"] = ("CHISQ propagated as median of contributing L1 values")
+                hhdrm["MSTRCAL"] = (True, "Master monochromator calibration created")
+                hdrm["NCOMBINE"] = (n_slopes, "Number of L1 dark slope images combined")
+                hdrm["COMBMETH"] = (combine_method, "Master combination method")
+                hdrm["UNCPROP"] = (True, "Uncertainty propagated during combination")
+                hdrm["CHIMETH"] = ("MEDIAN", "Combination method for L1 CHISQ values")
                 hdrm["HISTORY"] = dq_history
 
                 fits_writer_calib(
