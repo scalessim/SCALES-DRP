@@ -137,6 +137,13 @@ class LinearityCorrect(BasePrimitive):
                         )
                     self.action.args.ccddata.data = corrected_cube
                     self.action.args.ccddata.header['HISTORY'] = (f'Linearity correction applied using {os.path.basename(lin_coeff)}')
+                    # for RQLINFR (qc.ramp_qc in RampFit): pixels the correction reached, and fitted pixels
+                    self.action.args.lin_applied_mask = applied_mask
+                    try:
+                        self.action.args.lin_success = linearity_correct.read_success_map(lin_coeff)
+                    except Exception as e:
+                        self.logger.warning(f"Could not read SUCCESS from {lin_coeff}: {e}")
+                        self.action.args.lin_success = None
                     
                     fig, axes = scbasic.plot_linearity_correction_diagnostics(
                         raw_cube=sci_im_full_original,

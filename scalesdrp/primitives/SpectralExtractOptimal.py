@@ -67,9 +67,6 @@ class SpectralExtractOptimal(BasePrimitive):
             package = __name__.split('.')[0]
             calibfilepath = self.context.calib_file_path
             calib_path = str(get_resource_path(package, calibfilepath))+'/'
-            modslnam = self.action.args.ccddata.header['MODSLNAM']
-            dsprsnam = self.action.args.ccddata.header['DSPRSNAM']
-            filter = self.action.args.ccddata.header['FILTER']
             filename = self.action.args.ccddata.header.get("OFNAME")
             ifsmode = scbasic.ifsmode_from_header(
                 self.action.args.ccddata.header, self.logger, filename)

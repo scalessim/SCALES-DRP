@@ -69,9 +69,6 @@ class SpectralExtractChi(BasePrimitive):
             det_config = self.action.args.ccddata.header['MCLOCK']
             package = __name__.split('.')[0]
             det_config = str(det_config).strip()
-            modslnam = self.action.args.ccddata.header['MODSLNAM']
-            dsprsnam = self.action.args.ccddata.header['DSPRSNAM']
-            filter = self.action.args.ccddata.header['FILTER']
             filename = self.action.args.ccddata.header.get("OFNAME")
             ifsmode = scbasic.ifsmode_from_header(
                 self.action.args.ccddata.header, self.logger, filename)

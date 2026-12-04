@@ -318,7 +318,9 @@ class RampFit(BasePrimitive):
                     sat_applied=bool(self.config.instrument.apply_sat_mask) and n_reads > 1,
                     bpm_applied=bool(self.config.instrument.apply_bpm),
                     lin_applied=getattr(self.config.instrument, 'do_linearity', None),
-                    bpm=master_bpm)
+                    bpm=master_bpm,
+                    lin_applied_mask=getattr(self.action.args, 'lin_applied_mask', None),
+                    lin_success=getattr(self.action.args, 'lin_success', None))
                 qc.set_cards(self.action.args.ccddata.header, rq_cards)
                 self.logger.info(
                     f"L1 QC: {rq_cards['QCFLAG'][0]}"

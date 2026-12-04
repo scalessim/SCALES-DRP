@@ -479,11 +479,12 @@ RQ_MSKIGN_WARN = 0.001   # saturation mask ignored (no differences left)
 RQ_JUMPF_WARN = 0.01     # jump-flagged fraction of read differences
 RQ_OLSFR_WARN = 0.01     # OLS-fallback fraction
 RQ_BPMFR_WARN = 0.02     # BPM fraction
+RQ_LINFR_WARN = 0.03     # non-BPM pixels without a fitted linearity correction
 RQ_BORDER = 4            # reference-pixel border excluded from all fractions
 
 RQ_HARD = ['RQNREAD', 'RQNANFR', 'RQSATE', 'RQCHI2']
 RQ_WARN = ['RQCHI2P9', 'RQSATFR', 'RQNBRFR', 'RQBADSAT', 'RQMSKIGN', 'RQJUMPF',
-           'RQOLSFR', 'RQBPMFR', 'RQEXC']
+           'RQOLSFR', 'RQBPMFR', 'RQEXC', 'RQLINFR']
 
 # saturation_correct.RAMP_DQ bits
 _DQ_BPM, _DQ_SAT, _DQ_NBR, _DQ_BADSAT = 1, 2, 4, 8
@@ -497,7 +498,7 @@ def _active(shape, border=RQ_BORDER):
 
 def ramp_qc(slope, *, n_reads, chisq=None, info=None, dq=None, n_good_reads=None,
             pedestal=None, sat_applied=False, bpm_applied=False, lin_applied=None,
-            bpm=None):
+            bpm=None, lin_applied_mask=None, lin_success=None):
     """QC cards for one L1 ramp fit (section D of QC_indicators_proposal.md).
 
     slope : final L1 slope image (after BPM correction), DN/s
@@ -510,6 +511,9 @@ def ramp_qc(slope, *, n_reads, chisq=None, info=None, dq=None, n_good_reads=None
     pedestal : ramp_fit pedestal [DN], for RQPEDMED
     sat_applied, bpm_applied, lin_applied : whether each step ran (None = unknown)
     bpm : bad-pixel mask (bool) when dq is None, for RQBPMFR
+    lin_applied_mask : per-pixel mask returned by linearity_correct.apply_brandt_linearity_reference
+    lin_success : SUCCESS map of the linearity reference file. Failed fits carry identity coefficients and
+                  count as applied in lin_applied_mask, so RQLINFR counts them as uncorrected.
 
     Returns (cards, failed, warned).
     """
@@ -598,6 +602,27 @@ def ramp_qc(slope, *, n_reads, chisq=None, info=None, dq=None, n_good_reads=None
         p = np.asarray(pedestal, float)[act]
         c.value('RQPEDMED', float(np.nanmedian(p)) if np.isfinite(p).any() else np.nan,
                 'Median ramp pedestal [DN]')
+
+    # pixels left without a fitted linearity correction (BPM pixels excluded)
+    na_lin = na_ramp or not lin_applied or (lin_applied_mask is None and lin_success is None)
+    if not na_lin:
+        corrected = np.ones(slope.shape, bool)
+        if lin_applied_mask is not None:
+            corrected &= np.asarray(lin_applied_mask, bool)
+        if lin_success is not None:
+            corrected &= np.asarray(lin_success, bool)
+        if dq is not None:
+            notbpm = (np.asarray(dq).astype(np.uint32) & _DQ_BPM) == 0
+        elif bpm is not None:
+            notbpm = ~np.asarray(bpm, bool)
+        else:
+            notbpm = np.ones(slope.shape, bool)
+        sel = act & notbpm
+        linfr = float(np.mean(~corrected[sel])) if sel.any() else np.nan
+    else:
+        linfr = np.nan
+    c.soft('RQLINFR', linfr, linfr > RQ_LINFR_WARN,
+           f'Frac. no lin. fit (non-BPM), warn > {RQ_LINFR_WARN:g}', na=na_lin)
 
     for key, v, txt in (('RQSATAPP', sat_applied, 'Saturation mask applied'),
                         ('RQBPMAPP', bpm_applied, 'BPM correction applied'),

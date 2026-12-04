@@ -56,6 +56,18 @@ def _evaluate_coefficient_cube(
     return output
 
 
+def read_success_map(coefficient_file):
+    """SUCCESS map of a linearity reference file (True = fitted coefficients), or None if absent.
+
+    Pixels whose fit failed carry identity coefficients, so apply_brandt_linearity_reference
+    (apply_only_successful=False) counts them as applied although nothing is corrected.
+    """
+    with fits.open(coefficient_file) as hdul:
+        if "SUCCESS" not in hdul:
+            return None
+        return np.asarray(hdul["SUCCESS"].data, dtype=bool)
+
+
 def apply_brandt_linearity_reference(
     input_cube: np.ndarray,
     coefficient_file: str | Path,
