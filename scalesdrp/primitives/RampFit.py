@@ -328,6 +328,49 @@ class RampFit(BasePrimitive):
                 self.logger.warning(f"L1 QC cards not written: {e}")
                 self.action.args.ccddata.header['QCFLAG'] = ('BAD', 'QC failed to run')
 
+                # Single-fit recovery diagnostics (before interpolation).
+        # RF-03/RF-04 scientific verification is performed independently.
+            if n_reads > 1:
+                try:
+                    info = scbasic.RAMP_FIT_LAST_INFO
+                    shape = final_ramp.shape
+                    active = np.zeros(shape, dtype=bool)
+                    active[4:-4, 4:-4] = True
+                    n_active = int(active.sum())
+                    if not n_active:
+                        raise ValueError("No active detector pixels")
+
+                    def diagnostic_mask(key):
+                        mask = np.asarray(info[key], dtype=bool)
+                        if mask.shape != shape:
+                            raise ValueError(f"Invalid diagnostic shape: {key}")
+                        return mask
+
+                    failed = diagnostic_mask("failed_mask")
+                    no_pairs = diagnostic_mask("no_valid_pairs")
+                    emptied = diagnostic_mask("jump_emptied")
+                    jump_failed = diagnostic_mask("jump_failed")
+                    n_failed = int(np.count_nonzero(active & failed))
+                    n_no_pairs = int(np.count_nonzero(active & no_pairs))
+                    n_with_pairs = int(np.count_nonzero(active & failed & ~no_pairs))
+                    n_corrected = int(np.count_nonzero(active & failed & corrected_mask))
+                    recovery_cards = {
+                        "RQNACT": (n_active, "Active pixels, excluding reference border"),
+                        "RQNFIT": (n_active - n_failed, "Successful original ramp fits"),
+                        "RQFITFR": (1.0 - n_failed / n_active, "Successful original fit fraction"),
+                        "RQNFAIL": (n_failed, "Failed original ramp fits"),
+                        "RQFAILFR": (n_failed / n_active, "Failed original fit fraction"),
+                        "RQNNPAIR": (n_no_pairs, "Pixels without valid input read pairs"),
+                        "RQFPAIR": (n_with_pairs, "Failed fits despite valid input pairs"),
+                        "RQJEMPTY": (int(np.count_nonzero(active & emptied)), "Pixels with all pairs rejected by jumps"),
+                        "RQJFAIL": (int(np.count_nonzero(active & jump_failed)), "Pixels with jump detection exceptions"),
+                        "RQNCORR": (n_corrected, "Failed slope pixels interpolated"),
+                        "RQNCLEFT": (n_failed - n_corrected, "Failed slopes not locally interpolated"),
+                    }
+                    qc.set_cards(self.action.args.ccddata.header, recovery_cards)
+                except Exception as e:
+                    self.logger.warning(f"Ramp recovery QC cards not written: {e}")
+
             log_string = RampFit.__module__
             self.action.args.ccddata.header['HISTORY'] = log_string
             self.logger.info(log_string)

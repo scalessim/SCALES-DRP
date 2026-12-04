@@ -2224,7 +2224,7 @@ def build_master_from_stack(
 RAMP_FIT_LAST_INFO = {}
 
 
-def ramp_fit(
+def ramp_fit1(
     input_read,
     total_exptime,
     SIG_map_scaled,
@@ -2821,16 +2821,46 @@ def ramp_fit(
                 m_ped = np.vstack([np.ones((1, n_sub), dtype=bool), m_row2[:, idx]])
                 with warnings.catch_warnings():
                     warnings.filterwarnings("ignore", category=RuntimeWarning)
+                    
                     res = fitramp.fit_ramps(
                         d_ped, C_ped, sig_e[idx], diffs2use=m_ped,
                         countrateguess=np.clip(seed[idx] * ge, 0.0, None),
                         resetval=resetval[idx] * ge,
                         resetsig=resetsig[idx] * ge,
-                        rescale=True)
+                        rescale=True,
+                        return_weights=return_covariance_info)
                 row_slope[idx] = res.countrate / ge
                 row_ped[idx] = res.pedestal / ge
                 row_uncert[idx] = res.uncert / ge
                 row_chisq[idx] = res.chisq
+
+                if return_covariance_info:
+
+                    # Convert normalized difference weights into
+                    # effective weights on individual detector reads.
+                    w = np.asarray(
+                        res.weights,
+                        dtype=np.float64)
+                    w_read = np.zeros_like(w)
+
+                    # Contribution from the first normalized read.
+                    w_read[0] = w[0] / t0
+
+                    # Contributions from consecutive read differences.
+                    w_read[:-1] -= w[1:] / dtk
+                    w_read[1:] += w[1:] / dtk
+
+                    # The reset prior is derived from read0.
+                    # Include its contribution to the same measurement.
+                    w_read[0] += res.reset_weight
+
+                    # Save the effective weights.
+                    #read_weights[:, i, idx] = w_read
+                    read_weights[:, i, :][:, idx] = w_read
+                    # Save the photon-noise covariance seed in DN/s.
+                    covariance_seed[i, idx] = np.clip(
+                        seed[idx], 0.0, None)
+
             except Exception:
                 n_exc['final'] += 1
 
@@ -2920,6 +2950,754 @@ def ramp_fit(
         uncert,
         chisq
     )
+
+
+def ramp_fit(
+    input_read,
+    total_exptime,
+    SIG_map_scaled,
+    *,
+    return_pedestal=True,
+    reset_prior_strength=3.0,
+    use_sigma_clip=False,
+    sigma_clip=3.0,
+    max_iter=3,
+    min_reads=5,
+    tile=(128, 128),
+    JUMP_THRESH_ONEOMIT=20.25,
+    JUMP_THRESH_TWOOMIT=23.8,
+    group_dq=None,
+    gain=1.0,
+    return_covariance_info=False,
+):
+    """
+    Fit detector ramps and return slope, uncertainty, chi-square,
+    and optionally pedestal.
+
+    The preferred fit is fitramp with pedestal=True. If that fit
+    cannot be performed for a pixel, a robust OLS fit is used as
+    a fallback.
+
+    Parameters
+    ----------
+    input_read : ndarray, shape (Nreads, H, W)
+        Input detector ramp.
+
+    total_exptime : float
+        Total exposure time.
+
+    SIG_map_scaled : ndarray, shape (H, W)
+        Per-pixel noise estimate used by the ramp fitter.
+
+    return_pedestal : bool, optional
+        If True, return pedestal in addition to slope, uncertainty,
+        and chi-square.
+
+    reset_prior_strength : float, optional
+        Reset prior sigma is:
+
+            reset_prior_strength * SIG_map_scaled
+
+    use_sigma_clip : bool, optional
+        Apply an initial sigma-clipping mask to the reads.
+
+    sigma_clip : float, optional
+        Sigma threshold used by the optional clipping.
+
+    max_iter : int, optional
+        Maximum number of sigma-clipping iterations.
+
+    min_reads : int, optional
+        Minimum number of reads used during sigma clipping.
+
+    tile : tuple, optional
+        Tile size used for sigma clipping.
+
+    JUMP_THRESH_ONEOMIT : float, optional
+        fitramp threshold for one-omit jump detection.
+
+    JUMP_THRESH_TWOOMIT : float, optional
+        fitramp threshold for two-omit jump detection.
+
+    group_dq : ndarray, bool, shape (Nreads, H, W), optional
+        Dynamic read-validity mask.
+
+        True  = use read
+        False = reject read
+
+        The dynamic mask is always respected. No accepted consecutive
+        difference means a failed fit (0, 0, 1e30, -1).
+
+    gain : float or ndarray (H, W), optional
+        Detector gain in e-/DN, scalar or per-pixel map. fitramp models
+        photon noise in electrons, so reads and SIG_map_scaled are converted
+        to electrons for the fit and the results converted back. It also sets
+        the photon-noise term of the OLS fallback (rate_DN / gain). None fits
+        as if 1 e-/DN and omits photon noise from the OLS fallback.
+
+    Returns
+    -------
+    If return_pedestal=True:
+
+        slope, pedestal, uncertainty, chisq
+
+    otherwise:
+
+        slope, uncertainty, chisq
+
+    slope and uncertainty are in DN/s and the pedestal in DN, whatever the
+    gain. chisq is fitramp's chi-square (not per degree of freedom); for
+    pixels that fell back to OLS it includes read noise only. Fit
+    diagnostics (OLS-fallback mask and fraction, jump counts, fitramp
+    exceptions) are left in scales_basic.RAMP_FIT_LAST_INFO.
+    """
+
+    RAMP_FIT_LAST_INFO.clear()
+    input_read = np.asarray(input_read)
+    if input_read.ndim != 3 or min(input_read.shape) < 1:
+        raise ValueError("input_read must be a nonempty (N, H, W) cube")
+    N, H, W = input_read.shape
+    if not np.isfinite(total_exptime) or total_exptime <= 0:
+        raise ValueError("total_exptime must be finite and positive")
+    if not np.isfinite(reset_prior_strength) or reset_prior_strength <= 0:
+        raise ValueError("reset_prior_strength must be finite and positive")
+    SIG_map_scaled = np.asarray(SIG_map_scaled, dtype=float)
+    if SIG_map_scaled.shape != (H, W):
+        raise ValueError("SIG_map_scaled must have shape (H, W)")
+    invalid_noise = ~np.isfinite(SIG_map_scaled) | (SIG_map_scaled <= 0)
+    if group_dq is not None:
+        group_dq = np.asarray(group_dq, dtype=bool)
+        if group_dq.shape != input_read.shape:
+            raise ValueError("group_dq must match input_read.shape")
+    dt = float(total_exptime) / N
+    t = (np.arange(N, dtype=float) + 0.5) * dt
+    # Gain (e-/DN), scalar or (H, W) map. fitramp works in electrons, so reads
+    # and read noise are converted for the fit and the outputs converted back:
+    # slope, pedestal and uncertainty are returned in DN. gain=None keeps the
+    # old behaviour (fit as if 1 e-/DN, no photon noise in the OLS fallback).
+    if gain is None:
+        gain_map = np.ones((H, W), dtype=float)
+    else:
+        gain_map = np.broadcast_to(np.asarray(gain, dtype=float), (H, W)).copy()
+    invalid_gain = ~np.isfinite(gain_map) | (gain_map <= 0)
+    valid_cal = ~(invalid_gain | invalid_noise)
+    gain_median = float(np.median(gain_map[~invalid_gain])) if np.any(~invalid_gain) else np.nan
+    # Safe arithmetic placeholders only; invalid calibration pixels cannot fit.
+    gain_map[invalid_gain] = 1.0
+    SIG_map_scaled = np.where(invalid_noise, 1.0, SIG_map_scaled)
+    t1 = time.time()
+    # ================================================================
+    # Helper: sigma clipping
+    # ================================================================
+
+    def _sigma_clip_reads(cube, initial_mask):
+
+        from tqdm import tqdm
+        keep = np.ones_like(cube,dtype=bool)
+        Ty, Tx = tile
+
+        for y0 in tqdm(range(0, H, Ty),desc="σ-clip tiles"):
+            y1 = min(H,y0 + Ty)
+            for x0 in range(0, W, Tx):
+                x1 = min(W,x0 + Tx)
+                sub = cube[:,y0:y1,x0:x1]
+                n, ty, tx = sub.shape
+                k = ty * tx
+                Y = sub.reshape(n,k)
+                mask = initial_mask[:,y0:y1,x0:x1].reshape(n,k).copy()
+                time_idx = np.arange(n,dtype=np.float32)
+                for _ in range(max_iter):
+                    cnt = mask.sum(axis=0)
+                    if not np.any(cnt >= min_reads):
+                        break
+                    S0 = cnt
+                    St = (time_idx @ mask)
+                    Stt = ((time_idx ** 2) @ mask)
+                    Wy = np.where(mask, Y, 0.0)
+                    Sy = Wy.sum(axis=0)
+                    Sty = (time_idx @ Wy)
+                    Var_t = (Stt- (St * St) / np.maximum(S0, 1))
+                    Cov_ty = (Sty- (St * Sy)/ np.maximum(S0, 1))
+                    b = np.zeros(k,dtype=np.float32)
+                    ok = Var_t > 0
+                    b[ok] = (Cov_ty[ok]/ Var_t[ok])
+                    a = (Sy - b * St) / np.maximum(S0, 1)
+                    Yhat = (a+ np.outer(time_idx,b))
+                    resid = Y - Yhat
+                    resid[~mask] = np.nan
+                    s = np.nanstd(resid,axis=0)
+                    clip_ok = (cnt >= min_reads) & np.isfinite(s) & (s > 0)
+                    new_mask = mask & (~clip_ok[None,:] | (np.abs(resid) <= sigma_clip * s))
+                    if np.array_equal(new_mask,mask):
+                        break
+                    mask = new_mask
+                keep[:,y0:y1,x0:x1] = mask.reshape(n,ty,tx)
+        return keep
+
+    # ================================================================
+    # Helper: OLS chi-square
+    # ================================================================
+
+    def _ols_chisq_row(
+        reads_row,
+        valid_row,
+        t,
+        slope_row,
+        sig_row,
+    ):
+        """
+        Vectorized OLS chi-square for one detector row.
+
+        Parameters
+        ----------
+        reads_row : ndarray, shape (N, W)
+        valid_row : ndarray, bool, shape (N, W)
+        t : ndarray, shape (N,)
+        slope_row : ndarray, shape (W,)
+        sig_row : ndarray, shape (W,)
+
+        Returns
+        -------
+        chisq_row : ndarray, shape (W,)
+        """
+
+        # Valid points
+        mask = (
+            valid_row
+            & np.isfinite(reads_row)
+        )
+
+        nvalid = mask.sum(axis=0)
+
+        # --------------------------------------------------------------
+        # OLS intercept corresponding to supplied slope
+        #
+        # intercept = mean(y - slope*t)
+        # over valid reads
+        # --------------------------------------------------------------
+
+        model_without_intercept = (
+            t[:, None] * slope_row[None, :]
+        )
+
+        residual0 = (
+            reads_row
+            - model_without_intercept
+        )
+
+        # Ignore invalid reads
+        residual0_masked = np.where(
+            mask,
+            residual0,
+            0.0
+        )
+
+        intercept = np.full(
+            reads_row.shape[1],
+            np.nan,
+            dtype=float
+        )
+
+        good_count = nvalid > 0
+
+        intercept[good_count] = (
+            residual0_masked[:, good_count].sum(axis=0)
+            / nvalid[good_count]
+        )
+
+        # --------------------------------------------------------------
+        # Full model and residual
+        # --------------------------------------------------------------
+
+        model = (
+            intercept[None, :]
+            + model_without_intercept
+        )
+
+        residual = (
+            reads_row - model
+        )
+
+        # --------------------------------------------------------------
+        # Chi-square
+        # --------------------------------------------------------------
+
+        valid_sigma = (
+            np.isfinite(sig_row)
+            & (sig_row > 0)
+        )
+
+        good = (
+            (nvalid >= 2)
+            & np.isfinite(slope_row)
+            & np.isfinite(intercept)
+            & valid_sigma
+        )
+
+        chisq_row = np.full(
+            reads_row.shape[1],
+            np.nan,
+            dtype=float
+        )
+
+        normalized_resid2 = (
+            residual
+            / sig_row[None, :]
+        ) ** 2
+
+        normalized_resid2 = np.where(
+            mask,
+            normalized_resid2,
+            0.0
+        )
+
+        chisq_all = np.sum(
+            normalized_resid2,
+            axis=0
+        )
+
+        chisq_row[good] = (
+            chisq_all[good]
+        )
+
+        return chisq_row
+
+    # ================================================================
+    # Initial read-validity mask
+    # ================================================================
+
+    base_valid = np.isfinite(input_read)
+    if group_dq is not None:
+        base_valid &= group_dq
+    if use_sigma_clip:
+        base_valid &= _sigma_clip_reads(input_read, base_valid)
+    # Preserve vectorized subtraction; avoid unsigned integer wraparound.
+    diffs = np.subtract(input_read[1:], input_read[:-1],
+                        dtype=np.result_type(input_read.dtype, np.float32))
+    pair_mask = base_valid[1:] & base_valid[:-1] & np.isfinite(diffs)
+    n_good_reads = base_valid.sum(axis=0, dtype=np.int32)
+    n_valid_pairs = pair_mask.sum(axis=0, dtype=np.int32)
+    no_valid_pairs = n_valid_pairs == 0
+    pair_mask &= valid_cal[None,:,:]
+    base_valid &= valid_cal[None,:,:]
+
+    # ================================================================
+    # Reset prior
+    # ================================================================
+
+    first_read = input_read[0]
+
+    first_ok = (
+        base_valid[0]
+        & np.isfinite(first_read)
+    )
+
+    resetval_map = np.where(
+        first_ok,
+        first_read,
+        0.0
+    )
+
+    resetsig_map = np.where(
+        first_ok,
+        reset_prior_strength
+        * SIG_map_scaled,
+        np.inf
+    )
+
+    # ================================================================
+    # fitramp covariance objects
+    # ================================================================
+
+    C_no = None if N < 2 else fitramp.Covar(
+        t,
+        pedestal=False
+    )
+
+    C_ped = None if N < 2 else fitramp.Covar(
+        t,
+        pedestal=True
+    )
+
+    # ================================================================
+    # Output arrays
+    # ================================================================
+
+    slope = np.full(
+        (H, W),
+        np.nan,
+        dtype=float
+    )
+
+    ped = np.full(
+        (H, W),
+        np.nan,
+        dtype=float
+    )
+
+    uncert = np.full(
+        (H, W),
+        np.nan,
+        dtype=float
+    )
+
+    chisq = np.full(
+        (H, W),
+        np.nan,
+        dtype=float
+    )
+
+    # ================================================================
+    # Ramp fit row-by-row
+    # ================================================================
+
+    # fitramp (Brandt 2024; t-brandt/fitramp, "Fitramp Demonstration") works in
+    # electrons and on rates: resultant differences divided by Cov.delta_t, and in
+    # pedestal mode an extra first row, read0 / mean_t[0], so N rows for N reads.
+    # Reads and read noise are converted to electrons with gain_map here; slope,
+    # pedestal and uncertainty are converted back to DN.
+    dtk = C_no.delta_t[:, None] if N >= 2 else None
+    t0 = C_ped.mean_t[0] if N >= 2 else None
+    n_exc = {'seed': 0, 'jump': 0, 'final': 0}
+    jump_count = np.zeros((H, W), dtype=np.int32)
+    jump_reverted = np.zeros((H, W), dtype=bool)
+    ols_mask = np.zeros((H, W), dtype=bool)
+    # Degrees of freedom of the returned chi-square: usable differences - 1
+    # for the fitramp fit (validated on darks, RF-05), valid reads - 2 for OLS.
+    dof_map = np.zeros((H, W), dtype=np.int16)
+
+    failed_mask = np.ones((H,W), dtype=bool)
+    jump_emptied = np.zeros((H,W), dtype=bool)
+    jump_failed = np.zeros((H,W), dtype=bool)
+    jump_assessed = np.zeros((H,W), dtype=np.int32)
+    n_final_pairs = np.zeros((H,W), dtype=np.int32)
+    
+    # Optional RF04 covariance diagnostics.
+    if return_covariance_info:
+
+        read_weights = np.full(
+            (N, H, W),
+            np.nan,
+            dtype=np.float64)
+
+        covariance_seed = np.full(
+            (H, W),
+            np.nan,
+            dtype=np.float64)
+    slope.fill(0.0)
+    ped.fill(0.0)
+    uncert.fill(1e30)
+    chisq.fill(-1.0)
+
+    for i in range(H if N >= 2 else 0):
+
+        if i % 128 == 0:
+            print(f"Fitting row {i}/{H}...", flush=True)
+
+        g_row = gain_map[i]
+        sig_row = SIG_map_scaled[i, :]
+        sig_e = sig_row * g_row
+        d_e = diffs[:, i, :] * g_row[None, :] / dtk        # e-/s
+        m_row = pair_mask[:, i, :] & np.isfinite(d_e)
+        d_e[~m_row] = 0.0
+        if not np.any(m_row):
+            continue
+        resetval = resetval_map[i, :]
+        resetsig = resetsig_map[i, :]
+        reads_row = input_read[:, i, :]
+        valid_row = base_valid[:, i, :]
+
+        row_slope = np.full(W, np.nan, dtype=float)
+        row_ped = np.full(W, np.nan, dtype=float)
+        row_uncert = np.full(W, np.nan, dtype=float)
+        row_chisq = np.full(W, np.nan, dtype=float)
+
+        usable0 = m_row.sum(axis=0)
+
+        # ------------------------------------------------------------
+        # 1) Initial slope seed (DN/s): fitramp without pedestal, OLS
+        #    where that is not possible or fails
+        # ------------------------------------------------------------
+        seed = np.full(W, np.nan, dtype=float)
+        idx = usable0 >= 2
+        if np.any(idx):
+            try:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=RuntimeWarning)
+                    res = fitramp.fit_ramps(d_e[:, idx], C_no, sig_e[idx],
+                                            diffs2use=m_row[:, idx],
+                                            countrateguess=None, rescale=True)
+                seed[idx] = res.countrate / g_row[idx]
+            except Exception:
+                n_exc['seed'] += 1
+        bad_seed = ~np.isfinite(seed) & (usable0 >= 1)
+        if np.any(bad_seed):
+            seed[bad_seed] = (np.sum(d_e[:,bad_seed], axis=0) / usable0[bad_seed] / g_row[bad_seed])
+
+        # ------------------------------------------------------------
+        # 2) Jump detection (no-pedestal covariance, as mask_jumps requires)
+        # ------------------------------------------------------------
+        # Needs >= 3 usable differences: with 2 the detector cannot tell
+        # which one holds the jump and may reject both.
+        m_row2 = m_row.copy()
+        idx = usable0 >= 3
+        if np.any(idx):
+            try:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=RuntimeWarning)
+                    m2_sub, _ = fitramp.mask_jumps(
+                        d_e[:, idx], C_no, sig_e[idx],
+                        threshold_oneomit=JUMP_THRESH_ONEOMIT,
+                        threshold_twoomit=JUMP_THRESH_TWOOMIT,
+                        diffs2use=m_row[:, idx].copy())
+                m_row2[:, idx] = m2_sub.astype(bool) & m_row[:, idx]
+                jump_assessed[i, idx] = usable0[idx]
+            except Exception:
+                n_exc['jump'] += 1
+                jump_failed[i, idx] = True
+                m_row2[:, idx] = False
+        m_row2 &= m_row
+        jump_emptied[i] = (m_row2.sum(axis=0) == 0) & (usable0 > 0) & ~jump_failed[i]
+        jump_count[i] = (m_row & ~m_row2).sum(axis=0)
+        jump_count[i, jump_failed[i]] = 0
+        usable_final = m_row2.sum(axis=0)
+        n_final_pairs[i] = usable_final
+        dof_map[i] = np.maximum(usable_final - 1, 0)
+        # Safe seed for all jump-affected pixels, including one remaining pair.
+        affected = (jump_count[i] > 0) & (usable_final > 0)
+        seed[affected] = (np.sum(np.where(m_row2[:,affected], d_e[:,affected], 0), axis=0)
+                          / usable_final[affected] / g_row[affected])
+
+        # Re-seed pixels with flagged jumps from the remaining differences,
+        # so the jump does not inflate the count rate that sets the photon
+        # noise in the final fit's covariance.
+        idx = (jump_count[i] > 0) & (usable_final >= 2)
+        if np.any(idx):
+            try:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=RuntimeWarning)
+                    res = fitramp.fit_ramps(d_e[:, idx], C_no, sig_e[idx],
+                                            diffs2use=m_row2[:, idx],
+                                            countrateguess=None, rescale=True)
+                reseed = res.countrate / g_row[idx]
+                ok = np.isfinite(reseed)
+                seed[np.flatnonzero(idx)[ok]] = reseed[ok]
+            except Exception:
+                n_exc['seed'] += 1
+
+        # ------------------------------------------------------------
+        # 3) Final fitramp fit with pedestal: N rows, first = read0 / t0
+        # ------------------------------------------------------------
+        first_ok = valid_row[0] & np.isfinite(reads_row[0])
+        idx = ((usable_final >= 1)
+               & (np.isfinite(resetsig) | (usable_final >= 2))
+               & first_ok)
+        if np.any(idx):
+            try:
+                ge = g_row[idx]
+                n_sub = int(idx.sum())
+                d_ped = np.empty((N, n_sub), dtype=float)
+                d_ped[0] = reads_row[0, idx] * ge / t0
+                d_ped[1:] = np.where(m_row2[:, idx], d_e[:, idx], 0.0)
+                m_ped = np.vstack([np.ones((1, n_sub), dtype=bool), m_row2[:, idx]])
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=RuntimeWarning)
+                    res = fitramp.fit_ramps(
+                        d_ped, C_ped, sig_e[idx], diffs2use=m_ped,
+                        countrateguess=np.clip(seed[idx] * ge, 0.0, None),
+                        resetval=resetval[idx] * ge,
+                        resetsig=resetsig[idx] * ge,
+                        rescale=True,
+                        return_weights=return_covariance_info)
+                row_slope[idx] = res.countrate / ge
+                row_ped[idx] = res.pedestal / ge
+                row_uncert[idx] = res.uncert / ge
+                row_chisq[idx] = res.chisq
+                if return_covariance_info:
+                    if res.weights is None:
+                        raise RuntimeError(
+                            "fitramp did not return slope weights.")
+                    if res.reset_weight is None:
+                        raise RuntimeError(
+                            "fitramp did not return reset weights.")
+                    w = np.asarray(
+                        res.weights,
+                        dtype=np.float64)
+                    reset_w = np.asarray(
+                        res.reset_weight,
+                        dtype=np.float64)
+
+                    if w.shape != (N, n_sub):
+                        raise ValueError(
+                            f"Unexpected weight shape: {w.shape}; "
+                            f"expected {(N, n_sub)}")
+                    w_read = np.zeros_like(w)
+
+                    # First normalized read.
+                    w_read[0] = w[0] / t0
+
+                    # Consecutive read differences.
+                    w_read[:-1] -= w[1:] / dtk
+                    w_read[1:] += w[1:] / dtk
+
+                    # Reset prior derived from read0.
+                    w_read[0] += reset_w
+
+                    # Store weights using explicit row indexing.
+                    read_weights[:, i, :][:, idx] = w_read
+
+                    covariance_seed[i, idx] = np.maximum(
+                        seed[idx],0.0)
+
+            except Exception:
+                n_exc['final'] += 1
+                if return_covariance_info:
+                    import traceback
+                    print(
+                        f"Final fit or covariance diagnostic "
+                        f"failed at row {i}: {e}",
+                        flush=True)
+                    traceback.print_exc()
+                    raise
+
+        # ------------------------------------------------------------
+        # 4) OLS fallback where the final fit is missing or non-finite.
+        #    Only reads before the first jump-flagged difference are
+        #    used, so detected jumps are not carried into the slope.
+        #    Its chi-square includes read noise only.
+        # ------------------------------------------------------------
+        need = (~np.isfinite(row_slope) | ~np.isfinite(row_uncert)
+                | (row_uncert <= 0)) & (usable_final >= 1)
+        if np.any(need):
+            # Select first contiguous accepted segment, never cross a rejected pair.
+            cols = np.flatnonzero(need)
+            accepted = m_row2[:, cols]
+            start = np.argmax(accepted, axis=0)
+            k = np.arange(N-1)[:,None]
+            stop = np.min(np.where((k >= start) & ~accepted, k, N-1), axis=0)
+            r = np.arange(N)[:,None]
+            ols_valid = (r >= start) & (r <= stop) & valid_row[:,cols]
+            y = reads_row[:,cols]
+            ols_row, ols_unc = _ols_row_and_uncert(
+                y, ols_valid, t, sig_row[cols],
+                gain=None if gain is None else g_row[cols])
+            ols_chi = _ols_chisq_row(y, ols_valid, t, ols_row, sig_row[cols])
+            ok = np.isfinite(ols_row) & np.isfinite(ols_unc) & (ols_unc > 0)
+            c = cols[ok]
+            row_slope[c] = ols_row[ok]
+            row_uncert[c] = ols_unc[ok]
+            row_ped[c] = (np.sum(np.where(ols_valid, y - t[:,None]*ols_row, 0), axis=0)
+                          / ols_valid.sum(axis=0))[ok]
+            row_chisq[c] = ols_chi[ok]
+            ols_mask[i,c] = True
+            dof_map[i,c] = ols_valid.sum(axis=0)[ok] - 2
+
+            if return_covariance_info:
+                # Effective weights for the unweighted OLS slope.
+                n_ols_reads = ols_valid.sum(axis=0)
+                t_mean = (np.sum(np.where(ols_valid,t[:, None],0.0),axis=0) / n_ols_reads)
+                t_centered = np.where(ols_valid,t[:, None] - t_mean[None, :],0.0)
+                denominator = np.sum(
+                    t_centered**2,axis=0)
+                with np.errstate(
+                    divide="ignore",
+                    invalid="ignore"):
+                    w_ols = (
+                        t_centered/ denominator[None, :])
+                #read_weights[:, i, c] = w_ols[:, ok]
+                read_weights[:, i, :][:, c] = w_ols[:, ok]
+                covariance_seed[i, c] = np.maximum(ols_row[ok],0.0)
+
+        failed = (~np.isfinite(row_slope) | ~np.isfinite(row_uncert)
+                  | (row_uncert <= 0) | (usable_final < 1))
+        failed_mask[i] = failed
+        row_slope[failed] = 0.0
+        row_ped[failed] = 0.0
+        row_uncert[failed] = 1e30
+        row_chisq[failed | ~np.isfinite(row_chisq) | (row_chisq < 0)] = -1.0
+        dof_map[i,failed] = 0
+        if return_covariance_info:
+            read_weights[:, i, failed] = np.nan
+            covariance_seed[i, failed] = np.nan
+        # ------------------------------------------------------------
+        # Save row
+        # ------------------------------------------------------------
+
+        slope[i, :] = (
+            row_slope
+        )
+
+        ped[i, :] = (
+            row_ped
+        )
+
+        uncert[i, :] = (
+            row_uncert
+        )
+
+        chisq[i, :] = (
+            row_chisq
+        )
+
+    # ================================================================
+    # Finished
+    # ================================================================
+
+    t2 = time.time()
+
+    n_ols = int(ols_mask.sum())
+    RAMP_FIT_LAST_INFO.clear()
+    RAMP_FIT_LAST_INFO.update(
+        ols_mask=ols_mask,              # pixels that fell back to OLS
+        ols_frac=n_ols / ols_mask.size,
+        jump_count=jump_count,          # jump-flagged differences per pixel
+        jump_reverted=jump_reverted,    # legacy key; always False
+        n_exceptions=dict(n_exc),       # rows whose fitramp call raised, per step
+        gain_median=gain_median,
+        dof=dof_map,                    # chi-square degrees of freedom per pixel
+        n_reads=int(N),
+        n_satmask_ignored=0,
+        failed_mask=failed_mask, n_failed=int(failed_mask.sum()),
+        failed_frac=float(failed_mask.mean()), gls_mask=~(failed_mask | ols_mask),
+        n_good_reads=n_good_reads, n_valid_pairs=n_valid_pairs,
+        n_final_pairs=n_final_pairs, no_valid_pairs=no_valid_pairs,
+        n_no_valid_pairs=int(no_valid_pairs.sum()),
+        jump_emptied=jump_emptied, jump_failed=jump_failed,
+        jump_assessed=jump_assessed, invalid_gain_mask=invalid_gain,
+        invalid_noise_mask=invalid_noise,
+        chi_valid=~(failed_mask | ols_mask) & (dof_map > 0) & (chisq >= 0))
+    
+    if return_covariance_info:
+        RAMP_FIT_LAST_INFO.update(
+            read_weights=read_weights,
+            covariance_seed=covariance_seed,
+            read_times=t.copy(),
+            covariance_info_available=True)
+    if any(n_exc.values()):
+        warnings.warn(f"ramp_fit: fitramp exceptions by stage: {n_exc}", RuntimeWarning)
+
+    print(
+        f"Ramp fitting completed in "
+        f"{t2 - t1:.3f} seconds. OLS fallback: {n_ols:,} pixels "
+        f"({100 * n_ols / ols_mask.size:.3f}%). "
+        f"Failed: {failed_mask.sum():,} pixels."
+    )
+
+    if return_pedestal:
+
+        return (
+            slope,
+            ped,
+            uncert,
+            chisq
+        )
+
+    return (
+        slope,
+        uncert,
+        chisq
+    )
+
 ##################################################################################
 
 import time
@@ -7389,4 +8167,5 @@ def plot_extracted_cube_diagnostic(
     if not show:
         plt.close(fig)
     return fig, axes, info
+
 

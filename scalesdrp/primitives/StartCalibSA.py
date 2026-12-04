@@ -406,11 +406,9 @@ class StartCalibSA(BasePrimitive):
                     "No additional calibration products requested. "
                     "Stopping StartCalib.")
                 return self.action.args
-
-        self.logger.info("+++++++++++ detector level corrections are completed +++++++++++")
         
         # ============================================================
-        # Validate saturation-map creation
+        # saturation-map creation
         # ============================================================
         if do_l11:            
             if imtype != 'FLATLAMP' or sci_im_full_original.ndim != 3:
@@ -421,23 +419,46 @@ class StartCalibSA(BasePrimitive):
                 self.logger.error(msg)
                 raise ValueError(msg)
 
-            if self.config.instrument.do_linearity != True:
+            if (self.context.clobber is False and existing_products.get("_L11") is not None):
+                self.logger.info(f"L11 already exists for {filename}. ""Skipping L11 write.")
+
+            else:
+                scales_fits_writer(
+                    self.action.args.ccddata,
+                    table=self.action.args.table,
+                    output_file=self.action.args.name,
+                    output_dir=self.config.instrument.output_directory,
+                    quality_map=None,
+                    chisq=None,
+                    suffix="L11")
+
+                scbasic.proctab_update_sa(
+                    header=self.action.args.ccddata.header,
+                    output_dir=self.config.instrument.output_directory,
+                    input_filename=self.action.args.name,
+                    suffix="_L11",
+                    frame=None,
+                    proctab=self.proctab)
+                    
+                self.logger.info("L11 written for saturation-map creation.")
+            if not (do_l12 or do_l1):
+                self.logger.info("No additional products requested after L11.")
+                return self.action.args        
+
+        # ============================================================
+        # Validate BPM creation
+        # ============================================================
+        if do_l12:
+            if imtype not in ('DARK', 'FLATLAMP'):
                 msg = (
-                    "create_sat_map=True requires non-linearity correction. "
-                    "Please set do_linearity=True to create a saturation map.")
+                    "create_bpm=True requires IMTYPE='DARK' or 'FLATLAMP'. "
+                    f"Received IMTYPE='{imtype}'.")
                 self.logger.error(msg)
                 raise ValueError(msg)
-
-        #the saturation map is in linearity-corrected units, so the saturation mask is
-        #only valid on linearity-corrected ramps
-        if (sci_im_full_original.ndim == 3 and self.config.instrument.apply_sat_mask == True
-                and self.config.instrument.do_linearity != True):
-            msg = ("apply_sat_mask=True requires non-linearity correction. "
-                   "Set do_linearity=True, or apply_sat_mask=False to ramp-fit "
-                   "without the saturation mask.")
-            self.logger.error(msg)
-            raise ValueError(msg)
-
+        
+        ############# RAMP FITTING ###################################################
+        quality_map = None
+        
         raw_before_linearity = None
         corrected_cube = None
         sat_mask = None
@@ -467,50 +488,6 @@ class StartCalibSA(BasePrimitive):
                 self.action.args.ccddata.header['HISTORY'] = (f'Linearity correction applied using {os.path.basename(lin_coeff)}')
                 self.logger.info("+++++++++++ linearity correction finished +++++++++++")
 
-                #saving ACN&1/f corrected reads to create saturation map
-                if do_l11:
-                    if (self.context.clobber is False and existing_products.get("_L11") is not None):
-                        self.logger.info(f"L11 already exists for {filename}. ""Skipping L11 write.")
-
-                    else:
-                        scales_fits_writer(
-                            self.action.args.ccddata,
-                            table=self.action.args.table,
-                            output_file=self.action.args.name,
-                            output_dir=self.config.instrument.output_directory,
-                            quality_map=None,
-                            chisq=None,
-                            suffix="L11")
-
-                        scbasic.proctab_update_sa(
-                            header=self.action.args.ccddata.header,
-                            output_dir=self.config.instrument.output_directory,
-                            input_filename=self.action.args.name,
-                            suffix="_L11",
-                            frame=None,
-                            proctab=self.proctab)
-                    
-                        self.logger.info("L11 written for saturation-map creation.")
-                    if not (do_l12 or do_l1):
-                        self.logger.info("No additional products requested after L11.")
-                        return self.action.args
-            else:
-                self.action.args.ccddata.data = sci_im_full_original
-        
-
-        # ============================================================
-        # Validate BPM creation
-        # ============================================================
-        if do_l12:
-            if imtype not in ('DARK', 'FLATLAMP'):
-                msg = (
-                    "create_bpm=True requires IMTYPE='DARK' or 'FLATLAMP'. "
-                    f"Received IMTYPE='{imtype}'.")
-                self.logger.error(msg)
-                raise ValueError(msg)
-        
-        ############# RAMP FITTING ###################################################
-        quality_map = None
         # Gain (e-/DN): the scalar set above, or a map if gain_map_{cam}_{mode} is
         # set in the config. ramp_fit uses it for the photon noise and returns
         # slope and uncertainty in DN/s.
@@ -520,6 +497,7 @@ class StartCalibSA(BasePrimitive):
         self.action.args.ccddata.header['HISTORY'] = f'Ramp fit gain: {gain_desc}'
         chisq = None
         good_read_mask = final_reset = None     # for the QC cards
+        
         sci_im_full_original = self.action.args.ccddata.data
         n_reads = 1 if sci_im_full_original.ndim == 2 else sci_im_full_original.shape[0]
 
@@ -703,6 +681,49 @@ class StartCalibSA(BasePrimitive):
         except Exception as e:
             self.logger.warning(f"L1 QC cards not written: {e}")
             self.action.args.ccddata.header['QCFLAG'] = ('BAD', 'QC failed to run')
+
+                # Single-fit recovery diagnostics (before interpolation).
+        # RF-03/RF-04 scientific verification is performed independently.
+        if n_reads > 1:
+            try:
+                info = scbasic.RAMP_FIT_LAST_INFO
+                shape = final_ramp.shape
+                active = np.zeros(shape, dtype=bool)
+                active[4:-4, 4:-4] = True
+                n_active = int(active.sum())
+                if not n_active:
+                    raise ValueError("No active detector pixels")
+
+                def diagnostic_mask(key):
+                    mask = np.asarray(info[key], dtype=bool)
+                    if mask.shape != shape:
+                        raise ValueError(f"Invalid diagnostic shape: {key}")
+                    return mask
+
+                failed = diagnostic_mask("failed_mask")
+                no_pairs = diagnostic_mask("no_valid_pairs")
+                emptied = diagnostic_mask("jump_emptied")
+                jump_failed = diagnostic_mask("jump_failed")
+                n_failed = int(np.count_nonzero(active & failed))
+                n_no_pairs = int(np.count_nonzero(active & no_pairs))
+                n_with_pairs = int(np.count_nonzero(active & failed & ~no_pairs))
+                n_corrected = int(np.count_nonzero(active & failed & corrected_mask))
+                recovery_cards = {
+                    "RQNACT": (n_active, "Active pixels, excluding reference border"),
+                    "RQNFIT": (n_active - n_failed, "Successful original ramp fits"),
+                    "RQFITFR": (1.0 - n_failed / n_active, "Successful original fit fraction"),
+                    "RQNFAIL": (n_failed, "Failed original ramp fits"),
+                    "RQFAILFR": (n_failed / n_active, "Failed original fit fraction"),
+                    "RQNNPAIR": (n_no_pairs, "Pixels without valid input read pairs"),
+                    "RQFPAIR": (n_with_pairs, "Failed fits despite valid input pairs"),
+                    "RQJEMPTY": (int(np.count_nonzero(active & emptied)), "Pixels with all pairs rejected by jumps"),
+                    "RQJFAIL": (int(np.count_nonzero(active & jump_failed)), "Pixels with jump detection exceptions"),
+                    "RQNCORR": (n_corrected, "Failed slope pixels interpolated"),
+                    "RQNCLEFT": (n_failed - n_corrected, "Failed slopes not locally interpolated"),
+                }
+                qc.set_cards(self.action.args.ccddata.header, recovery_cards)
+            except Exception as e:
+                self.logger.warning(f"Ramp recovery QC cards not written: {e}")
 
         if do_l1 and (self.context.clobber or existing_products.get("_L1") is None):
 

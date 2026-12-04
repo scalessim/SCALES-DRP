@@ -157,7 +157,7 @@ class Ramp_Result:
         self.pedestal = None
         self.uncert_pedestal = None
         self.covar_countrate_pedestal = None
-        
+        self.reset_weight = None
         self.countrate_twoomit = None
         self.chisq_twoomit = None
         self.uncert_twoomit = None
@@ -215,7 +215,7 @@ class Ramp_Result:
         
         
 def fit_ramps(diffs, Cov, sig, countrateguess=None, diffs2use=None,
-              detect_jumps=False, resetval=0, resetsig=np.inf, rescale=True):
+              detect_jumps=False, resetval=0, resetsig=np.inf, rescale=True,return_weights=False):
 
     """
     Function fit_ramps.  Fits ramps to read differences using the 
@@ -249,6 +249,9 @@ def fit_ramps(diffs, Cov, sig, countrateguess=None, diffs2use=None,
                      possible overflow/underflow problems for long ramps.
                      Slightly increases computational cost.  Default
                      True. ]
+    10. return_weights [boolean, calculate slope fitting
+                    weights and reset-prior weight for covariance
+                    diagnostics. Default False.]
 
     Returns:
     Class Ramp_Result holding lots of information
@@ -360,7 +363,8 @@ def fit_ramps(diffs, Cov, sig, countrateguess=None, diffs2use=None,
         r.chisq = (A - B**2/C)/scale
         r.uncert = np.sqrt(scale/C)
         r.weights = dC/C
-
+        if return_weights:
+            r.reset_weight = np.zeros_like(r.countrate)
     # If we are computing the pedestal, then we use the other formulas
     # in the paper.
         
@@ -386,6 +390,31 @@ def fit_ramps(diffs, Cov, sig, countrateguess=None, diffs2use=None,
         r.uncert = np.sqrt(scale*M[-1]/detM)
         r.uncert_pedestal = np.sqrt(scale*M[0]/detM)
         r.covar_countrate_pedestal = -scale*M[1]/detM
+
+    # Optional slope weights for covariance diagnostics.
+    # These reproduce the existing pedestal-fit estimator
+    # with fixed covariance and read-selection masks.
+
+    if return_weights:
+
+        # First column of the inverse scaled covariance matrix.
+        # Masked differences must have zero contribution.
+        q = (
+            sgn * beta_extended.cumprod(axis=0)
+            * phi[1:] / theta[ndiffs])
+
+        q = -q * diffs2use
+
+        # Contribution of each measured difference
+        # to the fitted count rate.
+        r.weights = (
+            M[-1] * dC
+            - M[1] * q / dt) / detM
+
+        # Contribution of the reset prior
+        # to the fitted count rate.
+        r.reset_weight = (
+            -M[1] / detM / resetsig**2)
         
     # The code below computes the best chi squared, best-fit slope,
     # and its uncertainty leaving out each resultant difference in
@@ -554,8 +583,28 @@ def mask_jumps(diffs, Cov, sig, threshold_oneomit=20.25,
     # likelihoods and chi squared; getting the covariance matrix
     # reasonably close to correct is important.
     
-    countrateguess = np.median(d, axis=0)[np.newaxis, :]
-    countrateguess *= countrateguess > 0
+    #countrateguess = np.median(d, axis=0)[np.newaxis, :]
+    #countrateguess *= countrateguess > 0
+
+    # Estimate count rate from valid differences only.
+    valid = (
+        np.asarray(diffs2use, dtype=bool)
+        & np.isfinite(d)
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+
+        countrateguess = np.nanmedian(
+            np.where(valid, d, np.nan),
+            axis=0
+        )
+
+    countrateguess = np.where(
+        np.isfinite(countrateguess),
+        np.maximum(countrateguess, 0.0),
+        0.0
+    )[None, :]
 
     # boolean arrays to be used later
     recheck = np.ones(d.shape[1]) == 1
@@ -702,4 +751,190 @@ def getramps(countrate, sig, readtimes, nramps=10):
             counts[k] += np.random.randn(nramps)*sig
         
     return counts
+
+
+
+def test_pedestal_slope_weights():
+    """
+    Verify that the slope weights reproduce the
+    existing pedestal-enabled ramp-fitting result.
+    """
+
+    rng = np.random.default_rng(42)
+
+    nreads = 67
+    npix = 100
+
+    read_times = np.arange(nreads) + 0.5
+
+    cov = Covar(
+        read_times,
+        pedestal=True
+    )
+
+    sig = np.full(npix, 43.3)
+
+    true_rate = 3000.0
+    true_pedestal = 10000.0
+
+    reads = (
+        true_pedestal
+        + true_rate * read_times[:, None]
+        + rng.normal(
+            0,
+            sig[None, :],
+            size=(nreads, npix)
+        )
+    )
+
+    # Construct the pedestal-enabled input.
+    diffs = np.vstack([
+        reads[0:1] / read_times[0],
+        np.diff(reads, axis=0)
+        / np.diff(read_times)[:, None]
+    ])
+
+    # Different saturation cutoffs for each pixel.
+    mask = np.ones_like(diffs, dtype=bool)
+
+    for j in range(npix):
+
+        cutoff = rng.integers(2, nreads + 1)
+
+        mask[cutoff:, j] = False
+
+    # Add some internal masked differences.
+    mask[5, ::3] = False
+    mask[8, ::5] = False
+
+    resetval = reads[0].copy()
+    resetsig = 3.0 * sig
+
+    seed = np.full(npix, true_rate)
+
+    # Original fitting behavior.
+    original = fit_ramps(
+        diffs,
+        cov,
+        sig,
+        countrateguess=seed,
+        diffs2use=mask,
+        resetval=resetval,
+        resetsig=resetsig,
+        return_weights=False
+    )
+
+    # Fit with optional weight diagnostics.
+    result = fit_ramps(
+        diffs,
+        cov,
+        sig,
+        countrateguess=seed,
+        diffs2use=mask,
+        resetval=resetval,
+        resetsig=resetsig,
+        return_weights=True
+    )
+
+    # Reconstruct the fitted slope.
+    reconstructed = (
+        np.sum(result.weights * diffs, axis=0)
+        + result.reset_weight * resetval
+    )
+
+    difference = (
+        reconstructed - result.countrate
+    )
+
+    print("\n" + "=" * 65)
+    print("PEDESTAL SLOPE WEIGHT VERIFICATION")
+    print("=" * 65)
+
+    print(
+        "Number of tested ramps:",
+        npix
+    )
+
+    print(
+        "Maximum slope reconstruction error:",
+        np.max(np.abs(difference))
+    )
+
+    print(
+        "Median slope reconstruction error:",
+        np.median(np.abs(difference))
+    )
+
+    print(
+        "Maximum change in original slope:",
+        np.max(np.abs(
+            original.countrate - result.countrate
+        ))
+    )
+
+    print(
+        "Maximum change in original uncertainty:",
+        np.max(np.abs(
+            original.uncert - result.uncert
+        ))
+    )
+
+    print(
+        "Maximum change in pedestal:",
+        np.max(np.abs(
+            original.pedestal - result.pedestal
+        ))
+    )
+
+    print(
+        "Maximum change in chi-square:",
+        np.max(np.abs(
+            original.chisq - result.chisq
+        ))
+    )
+
+    print(
+        "Maximum weight of masked differences:",
+        np.max(np.abs(
+            result.weights[~mask]
+        ))
+    )
+
+    np.testing.assert_allclose(
+        reconstructed,
+        result.countrate,
+        rtol=1e-8,
+        atol=1e-8
+    )
+
+    np.testing.assert_array_equal(
+        original.countrate,
+        result.countrate
+    )
+
+    np.testing.assert_array_equal(
+        original.uncert,
+        result.uncert
+    )
+
+    np.testing.assert_array_equal(
+        original.pedestal,
+        result.pedestal
+    )
+
+    np.testing.assert_array_equal(
+        original.chisq,
+        result.chisq
+    )
+
+    np.testing.assert_allclose(
+        result.weights[~mask],
+        0.0,
+        atol=1e-12
+    )
+
+    print("\nTEST PASSED")
+    print("=" * 65)
+
+    return result
 
