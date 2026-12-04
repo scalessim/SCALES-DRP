@@ -148,6 +148,873 @@ def make_readnoise_header(source_header, *, gain, n_files, method, read0, read1,
     hdr.add_history('pair_diff uses non-overlapping independent CDS pairs.')
     return hdr
 
+def readnoise_from_full_dark_ramps(
+    rn_data,
+    source_header=None,
+    *,
+    gain=1.0,
+    skip_initial_reads=2,
+    n_channels=4,
+    ref_width=4,
+    subtract_global=True,
+    subtract_amp=False,
+    subtract_row=True,
+    exclude_ref_pixels=False,
+    initial_readnoise=None,
+    dark_current=None,
+    clip_sigma=8.0,
+    min_good_fraction=0.8,
+    min_good=20,
+    logger=None,
+):
+    """
+    Estimate per-pixel read noise using non-overlapping
+    CDS pairs from multiple dark ramps.
+
+    Parameters
+    ----------
+    rn_data : ndarray
+        Input dark ramps with shape:
+        (n_files, n_reads, ny, nx).
+
+        Input data must be in DN.
+
+    source_header : fits.Header, optional
+        Header inherited from the input calibration data.
+
+    gain : float or 2D ndarray
+        Detector gain in electrons/DN.
+
+        Used only for dark-current photon-noise
+        subtraction. Output read noise remains in DN.
+
+    skip_initial_reads : int
+        Number of initial reads excluded from estimation.
+
+    initial_readnoise : float or 2D ndarray, optional
+        Independent initial read-noise estimate in DN.
+
+        Used for identifying anomalous CDS measurements.
+        If None, sigma clipping is disabled.
+
+    dark_current : float or 2D ndarray, optional
+        Independently estimated dark-current slope
+        in DN/s.
+
+        If None, no photon-noise subtraction is applied.
+        The result then represents effective CDS-derived
+        read noise, including dark-current shot noise.
+
+    clip_sigma : float or None
+        Rejection threshold relative to the initial
+        CDS noise estimate.
+
+        None disables clipping.
+
+    min_good_fraction : float
+        Minimum fraction of CDS measurements retained.
+
+    min_good : int
+        Absolute minimum number of retained CDS samples.
+
+    Returns
+    -------
+    rn_dn : 2D ndarray
+        Estimated single-read noise in DN.
+
+    cds_noise_dn : 2D ndarray
+        Measured CDS noise before photon-noise
+        subtraction, in DN.
+
+    n_good : 2D ndarray
+        Number of retained CDS measurements.
+
+    bad_rn : 2D ndarray
+        Unreliable read-noise calibration mask.
+
+    hdr : fits.Header
+        Calibration metadata.
+
+    Notes
+    -----
+    - Uses non-overlapping CDS pairs.
+    - Uses online Welford variance accumulation.
+    - Does not modify the input dark ramps.
+    - Does not modify the master BPM.
+    - Invalid RN estimates remain NaN and are flagged.
+    - No spatial interpolation or arbitrary RN floor.
+    """
+
+    import numpy as np
+    from astropy.io import fits
+    from pathlib import Path
+
+    def report(message):
+
+        if logger is not None:
+            logger.info(message)
+        else:
+            print(message, flush=True)
+
+    # =====================================================
+    # 1. Validate inputs
+    # =====================================================
+
+    if rn_data.ndim != 4:
+        raise ValueError(
+            "rn_data must have shape "
+            "(n_files, n_reads, ny, nx)"
+        )
+
+    n_files, n_reads, ny, nx = rn_data.shape
+
+    shape = (ny, nx)
+
+    if n_files < 1:
+        raise ValueError("No input dark ramps.")
+
+    if source_header is None or "ITIME" not in source_header:
+        raise ValueError(
+            "Read interval unavailable. Provide read_time "
+            "or a source_header containing ITIME.")
+
+    read_time = source_header["ITIME"]
+
+    if not 0 <= skip_initial_reads < n_reads - 1:
+        raise ValueError("Invalid skip_initial_reads.")
+
+    if not 0 < min_good_fraction <= 1:
+        raise ValueError(
+            "min_good_fraction must be in (0, 1]."
+        )
+
+    if min_good < 2:
+        raise ValueError("min_good must be >= 2.")
+
+    if clip_sigma is not None and clip_sigma <= 0:
+        raise ValueError("clip_sigma must be positive.")
+
+    if not 0 <= ref_width < min(ny, nx) // 2:
+        raise ValueError("Invalid reference-pixel width.")
+
+    def prepare_map(value, name):
+
+        arr = np.asarray(value, dtype=np.float64)
+
+        if arr.ndim == 0:
+            return np.full(shape, float(arr))
+
+        if arr.shape != shape:
+            raise ValueError(
+                f"{name} must be scalar or shape {shape}."
+            )
+
+        return arr
+
+    gain_map = prepare_map(gain, "gain")
+
+    gain_valid = (
+        np.isfinite(gain_map)
+        & (gain_map > 0)
+    )
+
+    # =====================================================
+    # 2. Define non-overlapping CDS pairs
+    # =====================================================
+
+    pair_indices = list(
+        range(
+            skip_initial_reads,
+            n_reads - 1,
+            2
+        )
+    )
+
+    n_pairs_per_ramp = len(pair_indices)
+
+    n_total_pairs = (
+        n_files * n_pairs_per_ramp
+    )
+
+    required_samples = max(
+        min_good,
+        int(np.ceil(
+            min_good_fraction * n_total_pairs
+        ))
+    )
+
+    if required_samples > n_total_pairs:
+        raise ValueError(
+            f"Only {n_total_pairs} CDS pairs available, "
+            f"but {required_samples} are required."
+        )
+
+    # =====================================================
+    # 3. Dark-current photon-noise variance
+    # =====================================================
+
+    photon_variance = np.zeros(
+        shape,
+        dtype=np.float64
+    )
+
+    photon_valid = np.ones(
+        shape,
+        dtype=bool
+    )
+
+    if dark_current is not None:
+
+        dark_map = prepare_map(
+            dark_current,
+            "dark_current"
+        )
+
+        photon_valid = (
+            np.isfinite(dark_map)
+            & gain_valid
+        )
+
+        photon_variance[photon_valid] = (
+            np.maximum(
+                dark_map[photon_valid],
+                0.0
+            )
+            * read_time
+            / gain_map[photon_valid]
+        )
+
+    # =====================================================
+    # 4. Initial read-noise map for clipping
+    # =====================================================
+
+    use_clipping = (
+        initial_readnoise is not None
+        and clip_sigma is not None
+    )
+
+    if use_clipping:
+
+        initial_rn = prepare_map(
+            initial_readnoise,
+            "initial_readnoise"
+        ).copy()
+
+        initial_valid = (
+            np.isfinite(initial_rn)
+            & (initial_rn > 0)
+        )
+
+        active = np.ones(shape, dtype=bool)
+
+        if ref_width > 0:
+
+            active[:ref_width] = False
+            active[-ref_width:] = False
+            active[:, :ref_width] = False
+            active[:, -ref_width:] = False
+
+        donors = initial_valid & active
+
+        if not donors.any():
+            raise ValueError(
+                "Initial RN map has no valid active pixels."
+            )
+
+        global_rn = np.median(
+            initial_rn[donors]
+        )
+
+        # Use a conservative clipping scale.
+        #
+        # The initial map is noisy, so a small RN estimate
+        # should not produce an excessively narrow clipping
+        # interval.
+        #
+        # This modifies only the rejection threshold,
+        # not the final estimated read noise.
+
+        clipping_rn = np.where(
+            initial_valid,
+            np.maximum(initial_rn, global_rn),
+            global_rn
+        )
+
+        clipping_sigma = np.sqrt(
+            2.0 * clipping_rn**2
+            + photon_variance
+        )
+
+        clipping_limit = (
+            clip_sigma * clipping_sigma
+        )
+
+    else:
+
+        clipping_limit = None
+        global_rn = np.nan
+
+    # =====================================================
+    # 5. Allocate online statistics
+    # =====================================================
+
+    mean = np.zeros(
+        shape,
+        dtype=np.float64
+    )
+
+    M2 = np.zeros(
+        shape,
+        dtype=np.float64
+    )
+
+    n_good = np.zeros(
+        shape,
+        dtype=np.int32
+    )
+
+    n_finite = np.zeros(
+        shape,
+        dtype=np.int32
+    )
+
+    n_rejected = np.zeros(
+        shape,
+        dtype=np.int32
+    )
+
+    # =====================================================
+    # 6. Report calibration configuration
+    # =====================================================
+
+    report("=" * 75)
+    report("FULL-RAMP READ-NOISE ESTIMATION")
+    report("=" * 75)
+
+    report(f"Input ramps          : {n_files}")
+    report(f"Reads per ramp       : {n_reads}")
+    report(f"Detector shape       : {shape}")
+    report(f"Skipped initial reads: {skip_initial_reads}")
+    report(f"CDS pairs per ramp   : {n_pairs_per_ramp}")
+    report(f"Total CDS pairs      : {n_total_pairs}")
+    report(f"Required samples     : {required_samples}")
+    report(f"Read interval        : {read_time:.6f} s")
+    report(f"Global correction    : {subtract_global}")
+    report(f"Amplifier correction : {subtract_amp}")
+    report(f"Row correction       : {subtract_row}")
+    report(f"Sigma clipping       : {use_clipping}")
+    report(f"Photon subtraction   : {dark_current is not None}")
+
+    # =====================================================
+    # 7. Construct one corrected CDS image
+    # =====================================================
+
+    def get_cds(file_index, read_index):
+
+        cds = (
+            np.asarray(
+                rn_data[file_index, read_index + 1],
+                dtype=np.float64
+            )
+            - np.asarray(
+                rn_data[file_index, read_index],
+                dtype=np.float64
+            )
+        )
+
+        cds = subtract_common_offsets(
+            cds,
+            n_channels=n_channels,
+            subtract_global=subtract_global,
+            subtract_amp=subtract_amp,
+            subtract_row=subtract_row,
+            ref_width=ref_width,
+            active_only=not exclude_ref_pixels
+        )
+
+        return cds
+
+    # =====================================================
+    # 8. Estimate expected CDS signal for clipping
+    # =====================================================
+    #
+    # The clipping center is estimated from a small,
+    # distributed subset of CDS images.
+    #
+    # Using a median avoids allowing a single jump to
+    # strongly bias the clipping center.
+    #
+    # All CDS measurements, including those used here,
+    # are subsequently included in the variance estimator.
+
+    if use_clipping:
+
+        n_center_samples = min(
+            15,
+            n_total_pairs
+        )
+
+        sample_indices = np.unique(
+            np.linspace(
+                0,
+                n_total_pairs - 1,
+                n_center_samples,
+                dtype=int
+            )
+        )
+
+        center_stack = np.empty(
+            (len(sample_indices), ny, nx),
+            dtype=np.float32
+        )
+
+        report("Estimating robust CDS clipping center...")
+
+        for j, index in enumerate(sample_indices):
+
+            file_index = (
+                index // n_pairs_per_ramp
+            )
+
+            pair_index = (
+                index % n_pairs_per_ramp
+            )
+
+            read_index = pair_indices[pair_index]
+
+            center_stack[j] = get_cds(
+                file_index,
+                read_index
+            )
+
+        import warnings
+
+        with warnings.catch_warnings():
+
+            warnings.simplefilter(
+                "ignore",
+                RuntimeWarning
+            )
+
+            clipping_center = np.nanmedian(
+                center_stack,
+                axis=0
+            ).astype(np.float64)
+
+        del center_stack
+
+    else:
+
+        clipping_center = None
+
+    # =====================================================
+    # 9. Accumulate CDS statistics
+    # =====================================================
+
+    for file_index in range(n_files):
+
+        for read_index in pair_indices:
+
+            cds = get_cds(
+                file_index,
+                read_index
+            )
+
+            finite = np.isfinite(cds)
+
+            n_finite += finite
+
+            good = finite.copy()
+
+            if use_clipping:
+
+                # Do not clip pixels for which a reliable
+                # clipping center could not be estimated.
+
+                center_valid = np.isfinite(
+                    clipping_center
+                )
+
+                within_limit = (
+                    np.abs(
+                        cds - clipping_center
+                    )
+                    <= clipping_limit
+                )
+
+                good &= (
+                    ~center_valid
+                    | within_limit
+                )
+
+            n_rejected += finite & ~good
+
+            # ---------------------------------------------
+            # Welford online mean and variance update
+            # ---------------------------------------------
+
+            n_good[good] += 1
+
+            delta = (
+                cds[good] - mean[good]
+            )
+
+            mean[good] += (
+                delta / n_good[good]
+            )
+
+            delta2 = (
+                cds[good] - mean[good]
+            )
+
+            M2[good] += delta * delta2
+
+        report(
+            f"Processed ramp "
+            f"{file_index + 1:3d}/{n_files}"
+        )
+
+    # =====================================================
+    # 10. Calculate measured CDS variance
+    # =====================================================
+
+    cds_variance = np.full(
+        shape,
+        np.nan,
+        dtype=np.float64
+    )
+
+    sufficient = n_good >= 2
+
+    cds_variance[sufficient] = (
+        M2[sufficient]
+        / (n_good[sufficient] - 1)
+    )
+
+    # Guard against tiny negative numerical round-off.
+
+    cds_variance = np.where(
+        np.isfinite(cds_variance),
+        np.maximum(cds_variance, 0.0),
+        np.nan
+    )
+
+    cds_noise_dn = np.sqrt(
+        cds_variance
+    )
+
+    # =====================================================
+    # 11. Subtract photon noise
+    # =====================================================
+
+    rn_variance = (
+        cds_variance - photon_variance
+    ) / 2.0
+
+    # Do not replace negative variance estimates with
+    # an arbitrary positive read-noise floor.
+
+    bad_rn = (
+        (n_good < required_samples)
+        | ~np.isfinite(rn_variance)
+        | (rn_variance <= 0)
+        | ~photon_valid
+    )
+
+    rn_dn = np.full(
+        shape,
+        np.nan,
+        dtype=np.float64
+    )
+
+    valid_rn = ~bad_rn
+
+    rn_dn[valid_rn] = np.sqrt(
+        rn_variance[valid_rn]
+    )
+
+    # =====================================================
+    # 12. Active detector statistics
+    # =====================================================
+
+    active = np.ones(
+        shape,
+        dtype=bool
+    )
+
+    if ref_width > 0:
+
+        active[:ref_width] = False
+        active[-ref_width:] = False
+        active[:, :ref_width] = False
+        active[:, -ref_width:] = False
+
+    valid_active = active & valid_rn
+
+    n_active = np.count_nonzero(active)
+
+    n_valid = np.count_nonzero(
+        valid_active
+    )
+
+    n_bad = np.count_nonzero(
+        active & bad_rn
+    )
+
+    if n_valid == 0:
+        raise RuntimeError(
+            "No valid active read-noise estimates."
+        )
+
+    rn_values = rn_dn[valid_active]
+
+    rn_median = np.median(
+        rn_values
+    )
+
+    n_good_median = np.median(
+        n_good[valid_active]
+    )
+
+    rn_precision = (
+        100.0
+        / np.sqrt(
+            2.0 * (n_good_median - 1)
+        )
+    )
+
+    total_finite = np.sum(
+        n_finite[active],
+        dtype=np.int64
+    )
+
+    total_rejected = np.sum(
+        n_rejected[active],
+        dtype=np.int64
+    )
+
+    rejected_fraction = (
+        total_rejected / total_finite
+        if total_finite > 0
+        else np.nan
+    )
+
+    report("=" * 75)
+    report("FULL-RAMP READ-NOISE RESULTS")
+    report("=" * 75)
+
+    report(f"Active pixels       : {n_active:,}")
+    report(f"Valid RN pixels     : {n_valid:,}")
+    report(f"Invalid RN pixels   : {n_bad:,}")
+
+    report(
+        f"Valid fraction      : "
+        f"{100*n_valid/n_active:.6f}%"
+    )
+
+    report(
+        f"Median CDS samples  : "
+        f"{n_good_median:.1f}"
+    )
+
+    report(
+        f"Rejected CDS samples: "
+        f"{total_rejected:,}"
+    )
+
+    report(
+        f"Rejected fraction   : "
+        f"{100*rejected_fraction:.6f}%"
+    )
+
+    report(
+        f"Median RN           : "
+        f"{rn_median:.6f} DN"
+    )
+
+    report(
+        f"Nominal RN precision: "
+        f"{rn_precision:.4f}%"
+    )
+
+    report("\nREAD-NOISE DISTRIBUTION")
+
+    for p in [
+        0, 1, 5, 16, 25, 50,
+        75, 84, 95, 99, 100
+    ]:
+
+        report(
+            f"P{p:03d}: "
+            f"{np.percentile(rn_values, p):.6f} DN"
+        )
+
+    # =====================================================
+    # 13. Prepare FITS header
+    # =====================================================
+
+    hdr = (
+        source_header.copy()
+        if source_header is not None
+        else fits.Header()
+    )
+
+    hdr["IMTYPE"] = (
+        "READNOISE",
+        "Read-noise calibration"
+    )
+
+    hdr["BUNIT"] = (
+        "DN",
+        "Single-read noise in DN"
+    )
+
+    hdr["RNMETHOD"] = (
+        "FULL_CDS",
+        "Non-overlapping full-ramp CDS"
+    )
+
+    hdr["NFILES"] = (
+        n_files,
+        "Number of input dark ramps"
+    )
+
+    hdr["NREADS"] = (
+        n_reads,
+        "Reads per input ramp"
+    )
+
+    hdr["NPAIRS"] = (
+        n_total_pairs,
+        "Total available CDS pairs"
+    )
+
+    hdr["PAIRPRMP"] = (
+        n_pairs_per_ramp,
+        "CDS pairs per ramp"
+    )
+
+    hdr["SKIPREAD"] = (
+        skip_initial_reads,
+        "Initial reads excluded"
+    )
+
+    hdr["READTIME"] = (
+        float(read_time),
+        "Time between reads [s]"
+    )
+
+    hdr["GAIN"] = (
+        float(np.median(gain_map[gain_valid]))
+        if gain_valid.any() else "N/A",
+        "Detector gain [electron/DN]"
+    )
+
+    hdr["SUBGLOB"] = bool(subtract_global)
+    hdr["SUBAMP"] = bool(subtract_amp)
+    hdr["SUBROW"] = bool(subtract_row)
+
+    hdr["NCHANS"] = n_channels
+    hdr["REFWID"] = ref_width
+    hdr["EXCLREF"] = bool(exclude_ref_pixels)
+
+    hdr["RNCLIP"] = (
+        bool(use_clipping),
+        "CDS outlier rejection enabled"
+    )
+
+    hdr["CLIPSIG"] = (
+        float(clip_sigma)
+        if use_clipping else "N/A",
+        "CDS rejection threshold"
+    )
+
+    hdr["MINGOOD"] = (
+        required_samples,
+        "Minimum retained CDS samples"
+    )
+
+    hdr["MINGFRAC"] = (
+        float(min_good_fraction),
+        "Minimum retained sample fraction"
+    )
+
+    hdr["PHOTSUB"] = (
+        dark_current is not None,
+        "Dark-current shot noise subtracted"
+    )
+
+    hdr["NBADRN"] = (
+        int(np.count_nonzero(bad_rn)),
+        "Invalid RN estimates, full detector"
+    )
+
+    hdr["RNACTBAD"] = (
+        int(n_bad),
+        "Invalid active RN estimates"
+    )
+
+    hdr["RNMED"] = (
+        float(rn_median),
+        "Median active read noise [DN]"
+    )
+
+    hdr["RNNMED"] = (
+        float(n_good_median),
+        "Median retained CDS sample count"
+    )
+
+    hdr["RNERR"] = (
+        float(rn_precision),
+        "Nominal statistical RN error [%]"
+    )
+
+    hdr["RNREJFR"] = (
+        float(rejected_fraction)
+        if np.isfinite(rejected_fraction) else "N/A",
+        "Rejected fraction of finite active CDS"
+    )
+
+    hdr["RNVALID"] = (
+        float(n_valid / n_active),
+        "Valid active RN fraction"
+    )
+
+    hdr["FILLRN"] = (
+        "N/A",
+        "Invalid RN estimates not interpolated"
+    )
+
+    hdr.add_history(
+        "Read noise estimated using non-overlapping CDS."
+    )
+
+    hdr.add_history(
+        "Variance calculated using Welford accumulation."
+    )
+
+    hdr.add_history(
+        "Invalid read-noise estimates flagged and set to NaN."
+    )
+
+    # =====================================================
+    # 14. Prepare output arrays
+    # =====================================================
+
+    rn_dn = rn_dn.astype(np.float32)
+
+    cds_noise_dn = cds_noise_dn.astype(
+        np.float32
+    )
+
+    bad_rn = bad_rn.astype(np.uint8)
+    return (
+        rn_dn,
+        cds_noise_dn,
+        n_good,
+        bad_rn,
+        hdr
+    )
 
 
 def readnoise_from_cds_dark_exposures(
@@ -163,7 +1030,7 @@ def readnoise_from_cds_dark_exposures(
     subtract_amp=True,
     subtract_row=True,
     exclude_ref_pixels=False,
-    clip_sigma=5.0,
+    clip_sigma=50.0,
     min_good=2,
     method="pair_diff",
     fill_bad_with="median",

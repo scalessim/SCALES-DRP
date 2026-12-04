@@ -32,6 +32,60 @@ BRANDT_DQ = {
     "EXCESSIVE_DERIVATIVE": np.uint32(1 << 12),
 }
 
+BRANDT_FAIL_STAGE = {
+    "SUCCESS":                  0,
+    "INPUT_BPM":                1,
+    "INVALID_SATURATION":       2,
+    "INVALID_GAIN":             3,
+    "INVALID_READNOISE":        4,
+    "INSUFFICIENT_PREPARATION":  5,
+    "INSUFFICIENT_POSTPLATEAU":  6,
+    "INSUFFICIENT_DESIGN":       7,
+    "INSUFFICIENT_RAMPS":        8,
+    "SOLVER_EXCEPTION":         9,
+    "RANK_DEFICIENT":          10,
+    "NONFINITE_PARAMETERS":    11,
+    "POSTFIT_VALIDATION":       12,
+    "NOT_ATTEMPTED":          255,
+}
+
+BRANDT_DIAGNOSTICS = {
+    "NFINITE":      (np.uint32, 0),
+    "NSATVALID":    (np.uint32, 0),
+    "NINITVALID":   (np.uint32, 0),
+    "NPOSVALID":    (np.uint32, 0),
+    "NPREPVALID":   (np.uint32, 0),
+    "NPLATVALID":   (np.uint32, 0),
+    "NFINALVALID":  (np.uint32, 0),
+    "NCLIPPED":     (np.uint32, 0),
+    "NRAMPVALID":   (np.uint16, 0),
+    "NRAMPEMPTY":   (np.uint16, 0),
+    "FITRANK":      (np.int16, -1),
+    "NPARAM":       (np.uint16, 0),
+    "FITCOND":      (np.float32, np.nan),
+    "FITMIN":       (np.float32, np.nan),
+    "FITMAX":       (np.float32, np.nan),
+    "FITFRAC":      (np.float32, np.nan),
+    "MAXDERIV":     (np.float32, np.nan),
+    "FAILSTAGE":    (np.uint8, 255),
+}
+
+
+def initialize_brandt_diagnostics():
+    """Initialize diagnostics for one pixel."""
+    return {
+        name: default
+        for name, (_, default) in BRANDT_DIAGNOSTICS.items()
+    }
+
+
+def allocate_brandt_diagnostics(shape):
+    """Allocate diagnostic maps for a block or detector."""
+    return {
+        name: np.full(shape, default, dtype=dtype)
+        for name, (dtype, default) in BRANDT_DIAGNOSTICS.items()
+    }
+
 
 def validate_polynomial_terms(polynomial_terms: Iterable[int]) -> tuple[int, ...]:
     """Validate and normalize the nonlinear powers to fit."""
@@ -237,6 +291,10 @@ def prepare_pixel_data(
 
     nramps, _ = ramps.shape
     quality = np.uint32(0)
+    diagnostics = initialize_brandt_diagnostics()
+
+    diagnostics["NFINITE"] = int(
+        np.count_nonzero(np.isfinite(ramps)))
 
     skip_initial_reads = int(skip_initial_reads)
     minimum_reads_per_ramp = int(minimum_reads_per_ramp)
@@ -250,20 +308,33 @@ def prepare_pixel_data(
     minimum_total_samples = int(minimum_total_samples)
 
     def failed_result(flag):
+
+        stage_mapping = {
+            BRANDT_DQ["INVALID_SATURATION"]:
+                BRANDT_FAIL_STAGE["INVALID_SATURATION"],
+
+            BRANDT_DQ["INVALID_GAIN"]:
+                BRANDT_FAIL_STAGE["INVALID_GAIN"],
+
+            BRANDT_DQ["INVALID_READNOISE"]:
+                BRANDT_FAIL_STAGE["INVALID_READNOISE"],}
+
+        diagnostics["FAILSTAGE"] = stage_mapping.get(
+            flag,
+            BRANDT_FAIL_STAGE["INSUFFICIENT_PREPARATION"],)
+
         return {
             "SIGNAL": np.full_like(ramps, np.nan),
             "VARIANCE": np.full_like(ramps, np.nan),
             "VALID_MASK": np.zeros_like(ramps, dtype=bool),
             "PEDESTAL": np.full(nramps, np.nan),
             "NVALID_PER_RAMP": np.zeros(
-                nramps,
-                dtype=np.uint16,
-            ),
+                nramps, dtype=np.uint16),
             "NVALID_TOTAL": 0,
             "NVALID_RAMPS": 0,
             "SUCCESS": False,
             "QUALITY": np.uint32(quality | flag),
-        }
+            "DIAGNOSTICS": diagnostics.copy()}
 
     # ------------------------------------------------------------
     # Validate scalar calibration inputs
@@ -342,11 +413,17 @@ def prepare_pixel_data(
 
     valid &= ~after_saturation
 
+    diagnostics["NSATVALID"] = int(np.count_nonzero(valid))
+
     if skip_initial_reads > 0:
         valid[:, :skip_initial_reads] = False
 
+    diagnostics["NINITVALID"] = int(np.count_nonzero(valid))
+
     if require_positive_signal:
         valid &= signal >= 0.0
+
+    diagnostics["NPOSVALID"] = int(np.count_nonzero(valid))
 
     # ------------------------------------------------------------
     # Optional single-pixel diagnostics
@@ -434,11 +511,19 @@ def prepare_pixel_data(
 
     success = (
         total >= minimum_total_samples
-        and n_valid_ramps >= minimum_valid_ramps
-    )
+        and n_valid_ramps >= minimum_valid_ramps)
+    
+    diagnostics["NPREPVALID"] = total
+
+    diagnostics["NRAMPVALID"] = int(np.count_nonzero(
+        per_ramp >= minimum_reads_per_ramp))
+
+    diagnostics["NRAMPEMPTY"] = int(np.count_nonzero(per_ramp == 0))
 
     if not success:
         quality |= BRANDT_DQ["TOO_FEW_SAMPLES"]
+        diagnostics["FAILSTAGE"] = (
+            BRANDT_FAIL_STAGE["INSUFFICIENT_PREPARATION"])
 
     return {
         "SIGNAL": signal,
@@ -451,55 +536,214 @@ def prepare_pixel_data(
         "NVALID_RAMPS": n_valid_ramps,
         "SUCCESS": bool(success),
         "QUALITY": quality,
+        "DIAGNOSTICS": diagnostics.copy(),
     }
 
 
-def _build_design_matrix(signal, valid_mask, polynomial_terms, read_times=None):
-    """Build the shared-nonlinearity, per-ramp line-fit system."""
+def _build_design_matrix(
+    signal,
+    valid_mask,
+    polynomial_terms,
+    read_times=None,
+    *,
+    minimum_reads_per_ramp=4,
+):
+    """
+    Build the shared-nonlinearity, per-ramp line-fit system.
+
+    Only ramps with sufficient valid samples contribute
+    intercept and slope parameters.
+
+    Ramp indices returned by this function refer to the
+    original input ramp indices.
+    """
+
     signal = np.asarray(signal, dtype=np.float64)
     valid_mask = np.asarray(valid_mask, dtype=bool)
+
     terms = validate_polynomial_terms(polynomial_terms)
+
     if signal.ndim != 2 or valid_mask.shape != signal.shape:
-        raise ValueError("signal and valid_mask must share shape (n_ramps, n_reads).")
+        raise ValueError(
+            "signal and valid_mask must share shape "
+            "(n_ramps, n_reads)."
+        )
 
     nramps, nreads = signal.shape
-    if read_times is None:
-        times = np.broadcast_to(np.arange(nreads, dtype=np.float64), signal.shape)
-    else:
-        read_times = np.asarray(read_times, dtype=np.float64)
-        if read_times.shape == (nreads,):
-            times = np.broadcast_to(read_times, signal.shape)
-        elif read_times.shape == signal.shape:
-            times = read_times
-        else:
-            raise ValueError("read_times must have shape (n_reads,) or (n_ramps,n_reads).")
 
-    fit_mask = valid_mask & np.isfinite(signal) & np.isfinite(times)
+    # --------------------------------------------------------
+    # Construct read-time array
+    # --------------------------------------------------------
+
+    if read_times is None:
+
+        times = np.broadcast_to(
+            np.arange(nreads, dtype=np.float64),
+            signal.shape,
+        )
+
+    else:
+
+        read_times = np.asarray(
+            read_times,
+            dtype=np.float64,
+        )
+
+        if read_times.shape == (nreads,):
+
+            times = np.broadcast_to(
+                read_times,
+                signal.shape,
+            )
+
+        elif read_times.shape == signal.shape:
+
+            times = read_times
+
+        else:
+
+            raise ValueError(
+                "read_times must have shape "
+                "(n_reads,) or (n_ramps, n_reads)."
+            )
+
+    # --------------------------------------------------------
+    # Identify valid samples
+    # --------------------------------------------------------
+
+    fit_mask = (
+        valid_mask
+        & np.isfinite(signal)
+        & np.isfinite(times)
+    )
+
+    # --------------------------------------------------------
+    # Identify ramps with sufficient usable samples
+    # --------------------------------------------------------
+
+    counts = np.count_nonzero(fit_mask, axis=1)
+
+    active_ramps = np.flatnonzero(
+        counts >= minimum_reads_per_ramp
+    )
+
+    n_active_ramps = active_ramps.size
+
+    active_mask = np.zeros(nramps, dtype=bool)
+    active_mask[active_ramps] = True
+
+    fit_mask &= active_mask[:, None]
+
+    # --------------------------------------------------------
+    # Original ramp indices and read indices
+    # --------------------------------------------------------
+
     ramp_idx, read_idx = np.nonzero(fit_mask)
+
     measured = signal[ramp_idx, read_idx]
     sample_times = times[ramp_idx, read_idx]
 
-    n_terms = len(terms)
-    intercept_start = n_terms
-    slope_start = intercept_start + nramps
-    n_parameters = n_terms + 2 * nramps
+    # --------------------------------------------------------
+    # Map original ramp indices to compact parameter indices
+    # --------------------------------------------------------
 
-    design = np.zeros((measured.size, n_parameters), dtype=np.float64)
+    ramp_lookup = np.full(
+        nramps,
+        -1,
+        dtype=np.int32,
+    )
+
+    ramp_lookup[active_ramps] = np.arange(
+        n_active_ramps,
+        dtype=np.int32,
+    )
+
+    compact_ramp_idx = ramp_lookup[ramp_idx]
+
+    # --------------------------------------------------------
+    # Parameter layout
+    # --------------------------------------------------------
+
+    n_terms = len(terms)
+
+    intercept_start = n_terms
+
+    slope_start = (
+        intercept_start + n_active_ramps
+    )
+
+    n_parameters = (
+        n_terms + 2 * n_active_ramps
+    )
+
+    # --------------------------------------------------------
+    # Construct design matrix
+    # --------------------------------------------------------
+
+    design = np.zeros(
+        (measured.size, n_parameters),
+        dtype=np.float64,
+    )
+
+    # Shared nonlinear polynomial terms
     for column, power in enumerate(terms):
-        design[:, column] = measured**power
+
+        design[:, column] = measured ** power
 
     rows = np.arange(measured.size)
-    design[rows, intercept_start + ramp_idx] = -1.0
-    design[rows, slope_start + ramp_idx] = -sample_times
+
+    # Per-ramp intercepts
+    design[
+        rows,
+        intercept_start + compact_ramp_idx,
+    ] = -1.0
+
+    # Per-ramp slopes
+    design[
+        rows,
+        slope_start + compact_ramp_idx,
+    ] = -sample_times
+
+    # --------------------------------------------------------
+    # Store parameter layout
+    # --------------------------------------------------------
 
     layout = {
         "TERMS": terms,
-        "NONLINEAR": slice(0, n_terms),
-        "INTERCEPT": slice(intercept_start, slope_start),
-        "SLOPE": slice(slope_start, n_parameters),
+
+        "NONLINEAR": slice(
+            0,
+            n_terms,
+        ),
+
+        "INTERCEPT": slice(
+            intercept_start,
+            slope_start,
+        ),
+
+        "SLOPE": slice(
+            slope_start,
+            n_parameters,
+        ),
+
         "NPARAM": n_parameters,
+
+        "ACTIVE_RAMPS": active_ramps,
+
+        "NACTIVE_RAMPS": n_active_ramps,
+
+        "NRAMPS": nramps,
+
+        "FIT_MASK": fit_mask,
     }
-    return design, -measured, ramp_idx, read_idx, layout
+
+    return (
+        design,
+        -measured,
+        ramp_idx,
+        read_idx,
+        layout,
+    )
 
 
 def _solve_weighted(design, target, variance, *, rcond=None):
@@ -535,7 +779,11 @@ def _solve_weighted(design, target, variance, *, rcond=None):
     return parameters, int(rank), singular_values
 
 
-def _empty_pixel_result(polynomial_terms, nramps, quality=0):
+def _empty_pixel_result(
+    polynomial_terms,
+    nramps,
+    quality=0,
+):
     return {
         "COEFF": identity_coefficients(polynomial_terms),
         "QUALITY": np.uint32(quality),
@@ -551,6 +799,8 @@ def _empty_pixel_result(polynomial_terms, nramps, quality=0):
         "NITER": 0,
         "SUCCESS": False,
         "VALID_MASK": None,
+
+        **initialize_brandt_diagnostics(),
     }
 
 
@@ -830,10 +1080,12 @@ def fit_brandt_pixel(
     )
 
     quality = np.uint32(prepared["QUALITY"])
+    diagnostics = prepared["DIAGNOSTICS"].copy()
     if not prepared["SUCCESS"]:
         result = _empty_pixel_result(terms, nramps, quality | BRANDT_DQ["IDENTITY_FALLBACK"])
         result["PEDESTAL"] = prepared["PEDESTAL"]
         result["VALID_MASK"] = prepared["VALID_MASK"]
+        result.update(diagnostics)
         return result
 
     signal = prepared["SIGNAL"]
@@ -863,26 +1115,203 @@ def fit_brandt_pixel(
     #        print(f"Ramp {i}: last valid read = {valid[-1]}")
     #    else:
     #        print(f"Ramp {i}: no valid reads")
-
+    diagnostics["NPLATVALID"] = int(np.count_nonzero(working_mask))
     niter_completed = 0
-    def fallback(flag, mask=working_mask):
-        result = _empty_pixel_result(terms, nramps, quality | flag | BRANDT_DQ["IDENTITY_FALLBACK"])
-        result.update(PEDESTAL=prepared["PEDESTAL"], VALID_MASK=mask.copy(), NITER=niter_completed,
-                      PLATEAU_START=plateau_start)
+    #def fallback(flag, mask=working_mask):
+    #    result = _empty_pixel_result(terms, nramps, quality | flag | BRANDT_DQ["IDENTITY_FALLBACK"])
+    #    result.update(PEDESTAL=prepared["PEDESTAL"], VALID_MASK=mask.copy(), NITER=niter_completed,
+    #                  PLATEAU_START=plateau_start)
+    #    return result
+
+    #def solve(mask):
+    #    design, target, ri, ti, layout = _build_design_matrix(signal, mask, terms, read_times)
+    #    variances = variance[ri, ti]
+    #    if target.size <= layout["NPARAM"] or np.count_nonzero(np.sum(mask, axis=1) >= minimum_reads_per_ramp) < minimum_valid_ramps:
+    #        return None
+    #    try:
+    #        pars, rank, _ = _solve_weighted(design, target, variances, rcond=rcond)
+    #    except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+    #        return None
+    #    if rank < layout["NPARAM"] or not np.all(np.isfinite(pars)):
+    #        return None
+    #    return pars, design, target, ri, ti, layout, variances
+
+    def record_mask_diagnostics(mask):
+        diagnostics["FITMIN"] = np.nan
+        diagnostics["FITMAX"] = np.nan
+        diagnostics["FITFRAC"] = np.nan
+        counts = np.count_nonzero(mask, axis=1)
+        diagnostics["NFINALVALID"] = int(np.sum(counts))
+        diagnostics["NRAMPVALID"] = int(np.count_nonzero(
+            counts >= minimum_reads_per_ramp))
+        diagnostics["NRAMPEMPTY"] = int(
+            np.count_nonzero(counts == 0))
+
+        values = signal[mask]
+
+        if values.size:
+            diagnostics["FITMIN"] = float(np.min(values))
+            diagnostics["FITMAX"] = float(np.max(values))
+
+            #limits = prepared["USABLE_SATURATION_SIGNAL"]
+            limits = float(saturation) - prepared["PEDESTAL"]
+            ramp_indices = np.nonzero(mask)[0]
+            fractions = (values / limits[ramp_indices])
+            finite = np.isfinite(fractions)
+
+            if np.any(finite):
+                diagnostics["FITFRAC"] = float(np.max(fractions[finite]))
+
+
+    def fallback(flag, mask=None):
+
+        if mask is None:
+            mask = working_mask
+        record_mask_diagnostics(mask)
+        result = _empty_pixel_result(
+            terms,
+            nramps,
+            quality
+            | flag
+            | BRANDT_DQ["IDENTITY_FALLBACK"])
+
+        result.update(
+            PEDESTAL=prepared["PEDESTAL"],
+            VALID_MASK=mask.copy(),
+            NITER=niter_completed,
+            PLATEAU_START=plateau_start)
+        result.update(diagnostics)
         return result
 
+
     def solve(mask):
-        design, target, ri, ti, layout = _build_design_matrix(signal, mask, terms, read_times)
+
+        diagnostics["FITRANK"] = -1
+        diagnostics["FITCOND"] = np.nan
+
+        # --------------------------------------------------------
+        # Construct design matrix using qualifying ramps only
+        # --------------------------------------------------------
+
+        design, target, ri, ti, layout = (
+            _build_design_matrix(
+                signal,
+                mask & np.isfinite(variance) & (variance > 0),
+                terms,
+                read_times,
+                minimum_reads_per_ramp=minimum_reads_per_ramp,))
+
+        # Update the working mask to match the actual fitting mask.
+        # This also removes ramps that no longer qualify after
+        # plateau rejection or sigma clipping.
+
+        mask[...] = layout["FIT_MASK"]
+
+        record_mask_diagnostics(mask)
+
         variances = variance[ri, ti]
-        if target.size <= layout["NPARAM"] or np.count_nonzero(np.sum(mask, axis=1) >= minimum_reads_per_ramp) < minimum_valid_ramps:
+
+        diagnostics["NPARAM"] = layout["NPARAM"]
+
+        # --------------------------------------------------------
+        # Minimum number of qualifying ramps
+        # --------------------------------------------------------
+
+        if layout["NACTIVE_RAMPS"] < minimum_valid_ramps:
+
+            diagnostics["FAILSTAGE"] = (
+                BRANDT_FAIL_STAGE["INSUFFICIENT_RAMPS"]
+            )
+
             return None
+
+        # --------------------------------------------------------
+        # Minimum total number of usable samples
+        # --------------------------------------------------------
+
+        required_samples = (
+            minimum_reads_per_ramp * minimum_valid_ramps
+            if minimum_total_samples is None
+            else int(minimum_total_samples)
+        )
+
+        if (
+            target.size < required_samples
+            or target.size <= layout["NPARAM"]
+        ):
+
+            diagnostics["FAILSTAGE"] = (
+                BRANDT_FAIL_STAGE["INSUFFICIENT_DESIGN"]
+            )
+
+            return None
+
+        # --------------------------------------------------------
+        # Weighted least-squares solution
+        # --------------------------------------------------------
+
         try:
-            pars, rank, _ = _solve_weighted(design, target, variances, rcond=rcond)
-        except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+
+            pars, rank, singular_values = _solve_weighted(
+                design,
+                target,
+                variances,
+                rcond=rcond,
+            )
+
+        except (
+            np.linalg.LinAlgError,
+            ValueError,
+            FloatingPointError,
+        ):
+
+            diagnostics["FAILSTAGE"] = (
+                BRANDT_FAIL_STAGE["SOLVER_EXCEPTION"]
+            )
+
             return None
-        if rank < layout["NPARAM"] or not np.all(np.isfinite(pars)):
+
+        diagnostics["FITRANK"] = rank
+
+        # --------------------------------------------------------
+        # Condition number
+        # --------------------------------------------------------
+
+        if (
+            singular_values.size
+            and singular_values[-1] > 0
+        ):
+
+            diagnostics["FITCOND"] = float(
+                singular_values[0]/ singular_values[-1])
+        else:
+
+            diagnostics["FITCOND"] = np.inf
+
+        # --------------------------------------------------------
+        # Require a full-rank solution
+        # --------------------------------------------------------
+
+        if rank < layout["NPARAM"]:
+
+            diagnostics["FAILSTAGE"] = (
+                BRANDT_FAIL_STAGE["RANK_DEFICIENT"])
             return None
-        return pars, design, target, ri, ti, layout, variances
+
+        if not np.all(np.isfinite(pars)):
+
+            diagnostics["FAILSTAGE"] = (
+                BRANDT_FAIL_STAGE["NONFINITE_PARAMETERS"])
+            return None
+
+        return (
+            pars,
+            design,
+            target,
+            ri,
+            ti,
+            layout,
+            variances)
 
     fitted = None
     for iteration in range(maximum_iterations):
@@ -899,10 +1328,15 @@ def fit_brandt_pixel(
         keep = np.isfinite(residuals) & (np.abs(residuals / np.sqrt(sample_variance)) <= float(sigma_clip))
         if np.all(keep):
             break
+
         new_mask = working_mask.copy()
         new_mask[sample_ramps[~keep], sample_reads[~keep]] = False
         if np.array_equal(new_mask, working_mask):
             break
+
+        diagnostics["NCLIPPED"] += int(
+            np.count_nonzero(working_mask & ~new_mask))
+        
         working_mask = new_mask
         fitted = None  # Mask changed: coefficients must be refitted.
 
@@ -914,8 +1348,28 @@ def fit_brandt_pixel(
     coefficients = identity_coefficients(terms)
     for value, power in zip(parameters[layout["NONLINEAR"]], terms):
         coefficients[power] = value
-    intercepts = parameters[layout["INTERCEPT"]].copy()
-    slopes = parameters[layout["SLOPE"]].copy()
+    #intercepts = parameters[layout["INTERCEPT"]].copy()
+    #slopes = parameters[layout["SLOPE"]].copy()
+    # ------------------------------------------------------------
+    # Restore the original input-ramp dimensions
+    # ------------------------------------------------------------
+
+    intercepts = np.full(
+        nramps,
+        np.nan,
+        dtype=np.float64)
+
+    slopes = np.full(
+        nramps,
+        np.nan,
+        dtype=np.float64)
+
+    active_ramps = layout["ACTIVE_RAMPS"]
+
+    intercepts[active_ramps] = (parameters[layout["INTERCEPT"]])
+
+    slopes[active_ramps] = (parameters[layout["SLOPE"]])
+
     residuals = target - design @ parameters
     chisq, redchisq, n_valid, dof = compute_chisq(residuals, sample_variance, n_parameters=layout["NPARAM"])
     residual_rms = float(np.sqrt(np.mean(residuals**2))) if n_valid else np.nan
@@ -938,6 +1392,7 @@ def fit_brandt_pixel(
             quality |= BRANDT_DQ["NONFINITE_COEFFICIENT"]
         else:
             minimum_derivative = float(np.min(derivative))
+            diagnostics["MAXDERIV"] = float(np.max(derivative))
             if check_monotonic and minimum_derivative < derivative_tolerance:
                 quality |= BRANDT_DQ["NONMONOTONIC"]
                 success = False
@@ -953,14 +1408,33 @@ def fit_brandt_pixel(
     if not success:
         quality |= BRANDT_DQ["IDENTITY_FALLBACK"]
         coefficients = identity_coefficients(terms)
+
+    record_mask_diagnostics(working_mask)
+
+    if success:
+        diagnostics["FAILSTAGE"] = (
+            BRANDT_FAIL_STAGE["SUCCESS"])
+    else:
+        diagnostics["FAILSTAGE"] = (
+            BRANDT_FAIL_STAGE["POSTFIT_VALIDATION"])
+
     return {
-        "COEFF": coefficients, "QUALITY": quality, "CHISQ": chisq,
-        "REDCHISQ": redchisq, "NVALID": n_valid, "DOF": dof,
-        "PEDESTAL": prepared["PEDESTAL"], "SLOPE": slopes, "INTERCEPT": intercepts,
-        "RESIDUAL_RMS": residual_rms, "MIN_DERIVATIVE": minimum_derivative,
-        "NITER": niter_completed, "SUCCESS": success,
-        "VALID_MASK": working_mask, "PLATEAU_START": plateau_start,
-    }
+        "COEFF": coefficients, 
+        "QUALITY": quality,
+        "CHISQ": chisq,
+        "REDCHISQ": redchisq,
+        "NVALID": n_valid, 
+        "DOF": dof,
+        "PEDESTAL": prepared["PEDESTAL"],
+        "SLOPE": slopes,
+        "INTERCEPT": intercepts,
+        "RESIDUAL_RMS": residual_rms,
+        "MIN_DERIVATIVE": minimum_derivative,
+        "NITER": niter_completed,
+        "SUCCESS": success,
+        "VALID_MASK": working_mask,
+        "PLATEAU_START": plateau_start,
+        **diagnostics,}
 
 
 def _prepare_map(value, shape, *, name, dtype=np.float64):
@@ -993,6 +1467,7 @@ def _allocate_block_outputs(nramps, nrows, nx, polynomial_terms):
         "NITER": np.zeros((nrows, nx), dtype=np.uint16),
         "SUCCESS": np.zeros((nrows, nx), dtype=bool),
         "POLYNOMIAL_TERMS": terms,
+        **allocate_brandt_diagnostics((nrows, nx)),
     }
 
 
@@ -1047,7 +1522,7 @@ def fit_brandt_block(
         Detector gain in electrons per DN.
 
     readnoise : float or array-like
-        Read noise in electrons.
+        Read noise in DN.
 
     polynomial_terms : sequence of int
         Nonlinear polynomial powers to fit, for example ``(2, 3, 4)``.
@@ -1186,6 +1661,9 @@ def fit_brandt_block(
         "NITER": outputs["NITER"].ravel(),
         "SUCCESS": outputs["SUCCESS"].ravel(),
     }
+    flat.update({
+        key: outputs[key].ravel()
+        for key in BRANDT_DIAGNOSTICS})
 
     vector_output_keys = {
         "COEFF",
@@ -1209,7 +1687,7 @@ def fit_brandt_block(
         "NITER",
         "SUCCESS",
     )
-
+    result_keys += tuple(BRANDT_DIAGNOSTICS)
     # ------------------------------------------------------------------
     # Process pixels
     # ------------------------------------------------------------------
@@ -1225,7 +1703,7 @@ def fit_brandt_block(
             )
 
             flat["SUCCESS"][pixel] = False
-
+            flat["FAILSTAGE"][pixel] = (BRANDT_FAIL_STAGE["INPUT_BPM"])
             # This assumes _allocate_block_outputs() initializes COEFF
             # to the identity correction. If it does not, explicitly set
             # identity coefficients here.
@@ -1878,7 +2356,7 @@ def allocate_detector_outputs(
 
     identity = identity_coefficients(terms)
     outputs["COEFF"][:] = identity[:, None, None]
-
+    outputs.update(allocate_brandt_diagnostics((nrows, nx)))
     return outputs
 
 
@@ -1904,7 +2382,7 @@ def store_detector_block(
         "NITER",
         "SUCCESS",
     )
-
+    block_keys += tuple(BRANDT_DIAGNOSTICS)
     for key in block_keys:
         if key not in block_outputs:
             raise KeyError(f"Block outputs do not contain required key {key!r}.")
@@ -2023,7 +2501,50 @@ def write_linearity_reference_fits(
         ),
     ]
     hdus.append(fits.BinTableHDU.from_columns(columns, name="DQDEF"))
+    # Additional diagnostic image extensions
+    for name, (dtype, _) in BRANDT_DIAGNOSTICS.items():
+        if name not in outputs:
+            continue
+        hdu = _image_hdu(
+            outputs[name],
+            name,
+            dtype=dtype)
 
+        if name in {"FITMIN", "FITMAX"}:
+            hdu.header["BUNIT"] = "DN"
+
+        elif name in {"FITFRAC", "FITCOND", "MAXDERIV"}:
+            hdu.header["BUNIT"] = "1"
+
+        hdus.append(hdu)
+
+
+    # Failure-stage definition table
+
+    stage_names = list(BRANDT_FAIL_STAGE)
+
+    stage_values = [
+        BRANDT_FAIL_STAGE[name]
+        for name in stage_names]
+
+    columns = [
+        fits.Column(
+            name="NAME",
+            format="32A",
+            array=np.asarray(
+                stage_names,
+                dtype="S32",),),
+        fits.Column(
+            name="VALUE",
+            format="B",
+            array=np.asarray(
+                stage_values,
+                dtype=np.uint8,),),]
+
+    hdus.append(
+        fits.BinTableHDU.from_columns(
+            columns,
+            name="FAILDEF",))
     fits.HDUList(hdus).writeto(filename, overwrite=overwrite, checksum=True)
 
     return filename
@@ -2327,6 +2848,9 @@ def run_linearity_calibration(
             derivative_tolerance=derivative_tolerance,
             n_monotonic_test_points=n_monotonic_test_points,
             rcond=rcond,
+            maximum_correction_fraction=maximum_correction_fraction,
+            correction_floor_dn=correction_floor_dn,
+            maximum_derivative=maximum_derivative,
             progress=False,
             print_summary=False,
         )
@@ -2360,7 +2884,57 @@ def run_linearity_calibration(
     # 9. Final detector summary
     # ------------------------------------------------------------
     summary = summarize_brandt_block(outputs)
+    metadata = dict(metadata or {})
 
+    metadata.update({
+        "NRAMPS": nramps,
+        "NREADS": nreads,
+        "SKIPREAD": skip_initial_reads,
+        "NPEDREAD": n_pedestal_reads,
+        "SATFRAC": saturation_fraction,
+        "MINREAD": minimum_reads_per_ramp,
+        "MINRAMP": minimum_valid_ramps,
+
+        "MINSAMP": (
+            minimum_total_samples
+            if minimum_total_samples is not None
+            else minimum_reads_per_ramp
+                * minimum_valid_ramps),
+
+        "POSSIG": require_positive_signal,
+
+        "SIGCLIP": (
+            sigma_clip
+            if sigma_clip is not None
+            else "NONE"
+        ),
+
+        "MAXITER": maximum_iterations,
+        "MONOCHEK": check_monotonic,
+        "DERTOL": derivative_tolerance,
+        "NMONOTST": n_monotonic_test_points,
+
+        # Additional polynomial validation settings
+        "MAXCHI": (
+            maximum_reduced_chisq
+            if maximum_reduced_chisq is not None else "NONE"),
+
+        "MAXCORR": (
+            maximum_correction_fraction
+            if maximum_correction_fraction is not None else "NONE"),
+
+        "CORRFLO": correction_floor_dn,
+
+        "MAXDER": (
+            maximum_derivative
+            if maximum_derivative is not None else "NONE"),
+
+        "RCOND": (
+            rcond if rcond is not None else "DEFAULT"),
+
+        "RNUNIT": "DN",
+        "GAINUNIT": "electron/DN",
+        "VARMODEL": "RN^2 + S/g"})
     # ------------------------------------------------------------
     # 10. Write calibration reference FITS
     # ------------------------------------------------------------
@@ -2385,7 +2959,7 @@ def run_linearity_calibration(
         analyze_monotonic_fits(outputs, BRANDT_DQ)
 
         print_brandt_block_summary(outputs)
-
+        print_linearity_diagnostic_summary(outputs,border=4,)
         print(f"\nReference FITS written : {output_path}")
         print(f"Elapsed time           : {elapsed:.3f} s")
 
@@ -3417,7 +3991,8 @@ def diagnose_linearity_chisq(
         divide="ignore",
         invalid="ignore",
     ):
-        rn_variance = (rn_map / gain_map) ** 2
+        #rn_variance = (rn_map / gain_map) ** 2
+        rn_variance = rn_map ** 2
         photon_variance = (
             np.maximum(signal, 0.0) / gain_map
         )
@@ -3636,6 +4211,1327 @@ def diagnose_linearity_chisq(
     }
 
 
+def diagnose_brandt_pixel_failure(
+    pixel_ramps,
+    saturation,
+    *,
+    gain,
+    readnoise,
+    polynomial_terms=(2, 3, 4),
+    read_times=None,
+    skip_initial_reads=2,
+    n_pedestal_reads=2,
+    saturation_fraction=0.95,
+    minimum_reads_per_ramp=4,
+    minimum_total_samples=None,
+    minimum_valid_ramps=2,
+    require_positive_signal=True,
+    sigma_clip=5.0,
+    maximum_iterations=3,
+    rcond=None,
+    pixel=None,
+    plot=True,
+):
+    """
+    Diagnose sample rejection and rank deficiency in the
+    existing Brandt linearity calibration.
+
+    Parameters
+    ----------
+    pixel_ramps : ndarray
+        Shape (n_ramps, n_reads).
+
+    saturation : float
+        Absolute saturation threshold in DN.
+
+    gain : float
+        Gain in electrons/DN.
+
+    readnoise : float
+        Read noise in DN.
+
+    pixel : tuple or None
+        Optional detector coordinates (x, y).
+
+    Returns
+    -------
+    diagnostics : dict
+        Sample accounting, masks, rank diagnostics,
+        and identified failure stage.
+    """
+
+    ramps = np.asarray(pixel_ramps, dtype=np.float64)
+
+    if ramps.ndim != 2:
+        raise ValueError(
+            "pixel_ramps must have shape (n_ramps, n_reads)"
+        )
+
+    nramps, nreads = ramps.shape
+    terms = validate_polynomial_terms(polynomial_terms)
+
+    if minimum_total_samples is None:
+        minimum_total_samples = (
+            minimum_reads_per_ramp * minimum_valid_ramps
+        )
+
+    print("\n" + "=" * 85)
+    print(f"BRANDT LINEARITY FAILURE DIAGNOSTICS: {pixel}")
+    print("=" * 85)
+
+    print(f"Input ramps              : {nramps}")
+    print(f"Reads per ramp           : {nreads}")
+    print(f"Saturation DN            : {saturation:.4f}")
+    print(f"Gain                     : {gain:.4f}")
+    print(f"Read noise [DN]          : {readnoise:.4f}")
+    print(f"Polynomial terms         : {terms}")
+    print(f"Minimum reads per ramp   : {minimum_reads_per_ramp}")
+    print(f"Minimum valid ramps      : {minimum_valid_ramps}")
+    print(f"Minimum total samples    : {minimum_total_samples}")
+
+    diagnostics = {
+        "pixel": pixel,
+        "stages": {},
+        "iterations": [],
+        "failure_stage": None,
+    }
+
+    def record_stage(name, mask):
+
+        counts = np.sum(mask, axis=1)
+
+        diagnostics["stages"][name] = {
+            "counts": counts.copy(),
+            "total": int(counts.sum()),
+            "valid_ramps": int(np.count_nonzero(counts)),
+            "qualified_ramps": int(
+                np.count_nonzero(
+                    counts >= minimum_reads_per_ramp
+                )
+            ),
+            "mask": mask.copy(),
+        }
+
+        print(
+            f"{name:<28s} "
+            f"total={counts.sum():5d} "
+            f"ramps={np.count_nonzero(counts):3d} "
+            f"counts={counts}"
+        )
+
+    # ---------------------------------------------------------
+    # Stage 1: Original finite samples
+    # ---------------------------------------------------------
+
+    valid = np.isfinite(ramps)
+
+    record_stage("Finite input", valid)
+
+    # ---------------------------------------------------------
+    # Stage 2: Pedestal subtraction
+    # ---------------------------------------------------------
+
+    pedestal, _ = estimate_ramp_pedestals(
+        ramps,
+        n_pedestal_reads=n_pedestal_reads,
+        pedestal_start_read=0,
+    )
+
+    signal = ramps - pedestal[:, None]
+
+    valid &= np.isfinite(signal)
+
+    record_stage("After pedestal subtraction", valid)
+
+    # ---------------------------------------------------------
+    # Stage 3: Saturation selection
+    # ---------------------------------------------------------
+
+    usable_saturation = (
+        saturation - pedestal
+    ) * saturation_fraction
+
+    valid &= (
+        np.isfinite(usable_saturation)
+        & (usable_saturation > 0)
+    )[:, None]
+
+    record_stage("Valid saturation range", valid)
+
+    crossed = (
+        ~np.isfinite(signal)
+        | (signal >= usable_saturation[:, None])
+    )
+
+    after_saturation = np.maximum.accumulate(
+        crossed,
+        axis=1,
+    )
+
+    valid &= ~after_saturation
+
+    record_stage("After saturation masking", valid)
+
+    # ---------------------------------------------------------
+    # Stage 4: Initial read rejection
+    # ---------------------------------------------------------
+
+    valid[:, :skip_initial_reads] = False
+
+    record_stage("After skipping initial reads", valid)
+
+    # ---------------------------------------------------------
+    # Stage 5: Positive signal requirement
+    # ---------------------------------------------------------
+
+    if require_positive_signal:
+        valid &= signal >= 0
+
+    record_stage("After positive signal test", valid)
+
+    # ---------------------------------------------------------
+    # Stage 6: Minimum reads per ramp
+    # ---------------------------------------------------------
+
+    counts = valid.sum(axis=1)
+
+    valid &= (
+        counts >= minimum_reads_per_ramp
+    )[:, None]
+
+    record_stage("After minimum-read test", valid)
+
+    # ---------------------------------------------------------
+    # Stage 7: Existing production preparation
+    # ---------------------------------------------------------
+
+    prepared = prepare_pixel_data(
+        ramps,
+        saturation,
+        gain=gain,
+        readnoise=readnoise,
+        skip_initial_reads=skip_initial_reads,
+        n_pedestal_reads=n_pedestal_reads,
+        saturation_fraction=saturation_fraction,
+        minimum_reads_per_ramp=minimum_reads_per_ramp,
+        minimum_total_samples=minimum_total_samples,
+        minimum_valid_ramps=minimum_valid_ramps,
+        require_positive_signal=require_positive_signal,
+    )
+
+    signal = prepared["SIGNAL"]
+    variance = prepared["VARIANCE"]
+    working_mask = prepared["VALID_MASK"].copy()
+
+    record_stage("Production prepared mask", working_mask)
+
+    diagnostics["prepared"] = prepared
+
+    if not prepared["SUCCESS"]:
+
+        diagnostics["failure_stage"] = "PREPARE_PIXEL_DATA"
+
+        print("\nFAILURE: prepare_pixel_data()")
+
+        print(
+            "Valid samples:",
+            prepared["NVALID_TOTAL"],
+        )
+
+        print(
+            "Valid ramps:",
+            prepared["NVALID_RAMPS"],
+        )
+
+    # ---------------------------------------------------------
+    # Stage 8: Plateau rejection
+    # ---------------------------------------------------------
+
+    else:
+
+        working_mask, plateau_start = exclude_plateau_reads(
+            signal,
+            working_mask,
+            skip_initial_reads=skip_initial_reads,
+            reference_diff_reads=20,
+            plateau_fraction=0.60,
+            small_difference_fraction=0.70,
+            plateau_window=15,
+            required_fraction=0.70,
+        )
+
+        record_stage("After plateau rejection", working_mask)
+
+        diagnostics["plateau_start"] = plateau_start
+
+        print("\nPlateau start reads:", plateau_start)
+
+        # -----------------------------------------------------
+        # Stage 9: Reproduce fitting and sigma clipping
+        # -----------------------------------------------------
+
+        for iteration in range(maximum_iterations + 1):
+
+            print(f"\nFitting iteration {iteration + 1}")
+            print("-" * 65)
+
+            counts = working_mask.sum(axis=1)
+
+            empty_ramps = np.flatnonzero(counts == 0)
+
+            insufficient_ramps = np.flatnonzero(
+                (counts > 0)
+                & (counts < minimum_reads_per_ramp)
+            )
+
+            design, target, ri, ti, layout = (
+                _build_design_matrix(
+                    signal,
+                    working_mask,
+                    terms,
+                    read_times,
+                )
+            )
+
+            sample_variance = variance[ri, ti]
+
+            n_parameters = layout["NPARAM"]
+
+            zero_columns = np.flatnonzero(
+                np.all(design == 0, axis=0)
+            )
+
+            info = {
+                "iteration": iteration + 1,
+                "n_samples": target.size,
+                "n_parameters": n_parameters,
+                "empty_ramps": empty_ramps,
+                "insufficient_ramps": insufficient_ramps,
+                "zero_columns": zero_columns,
+                "rank": None,
+            }
+
+            diagnostics["iterations"].append(info)
+
+            print(f"Number of samples    : {target.size}")
+            print(f"Number of parameters : {n_parameters}")
+            print(f"Empty ramps          : {empty_ramps}")
+            print(f"Insufficient ramps   : {insufficient_ramps}")
+            print(f"Zero matrix columns  : {zero_columns}")
+
+            if target.size <= n_parameters:
+
+                diagnostics["failure_stage"] = (
+                    "INSUFFICIENT_SAMPLES_FOR_DESIGN"
+                )
+
+                print("FAILURE: insufficient samples for design.")
+                break
+
+            if (
+                np.count_nonzero(
+                    counts >= minimum_reads_per_ramp
+                ) < minimum_valid_ramps
+            ):
+
+                diagnostics["failure_stage"] = (
+                    "INSUFFICIENT_VALID_RAMPS"
+                )
+
+                print("FAILURE: insufficient valid ramps.")
+                break
+
+            try:
+
+                pars, rank, singular_values = _solve_weighted(
+                    design,
+                    target,
+                    sample_variance,
+                    rcond=rcond,
+                )
+
+            except (
+                np.linalg.LinAlgError,
+                ValueError,
+                FloatingPointError,
+            ) as exc:
+
+                diagnostics["failure_stage"] = (
+                    "SOLVER_EXCEPTION"
+                )
+
+                print(f"FAILURE: {exc}")
+                break
+
+            info["rank"] = rank
+            info["singular_values"] = singular_values
+
+            print(f"Matrix rank          : {rank}")
+            print(f"Expected rank        : {n_parameters}")
+
+            if rank < n_parameters:
+
+                diagnostics["failure_stage"] = (
+                    "RANK_DEFICIENT"
+                )
+
+                print("FAILURE: rank-deficient design matrix.")
+                break
+
+            if not np.all(np.isfinite(pars)):
+
+                diagnostics["failure_stage"] = (
+                    "NONFINITE_PARAMETERS"
+                )
+
+                print("FAILURE: nonfinite fitted parameters.")
+                break
+
+            residuals = target - design @ pars
+
+            normalized_residuals = (
+                residuals / np.sqrt(sample_variance)
+            )
+
+            info["residual_rms"] = float(
+                np.sqrt(np.mean(residuals**2))
+            )
+
+            print(
+                f"Residual RMS [DN]    : "
+                f"{info['residual_rms']:.6f}"
+            )
+
+            # Final refit: no further clipping.
+            if (
+                sigma_clip is None
+                or iteration == maximum_iterations
+            ):
+                break
+
+            keep = (
+                np.isfinite(normalized_residuals)
+                & (
+                    np.abs(normalized_residuals)
+                    <= sigma_clip
+                )
+            )
+
+            print(
+                "Sigma-clipped samples:",
+                np.count_nonzero(~keep),
+            )
+
+            if np.all(keep):
+                break
+
+            new_mask = working_mask.copy()
+
+            new_mask[
+                ri[~keep],
+                ti[~keep],
+            ] = False
+
+            if np.array_equal(new_mask, working_mask):
+                break
+
+            working_mask = new_mask
+
+            record_stage(
+                f"After sigma clip {iteration + 1}",
+                working_mask,
+            )
+
+    diagnostics["final_mask"] = working_mask
+
+    # ---------------------------------------------------------
+    # Compare against the actual production result
+    # ---------------------------------------------------------
+
+    production_result = fit_brandt_pixel(
+        ramps,
+        saturation,
+        gain=gain,
+        readnoise=readnoise,
+        polynomial_terms=terms,
+        read_times=read_times,
+        skip_initial_reads=skip_initial_reads,
+        n_pedestal_reads=n_pedestal_reads,
+        saturation_fraction=saturation_fraction,
+        minimum_reads_per_ramp=minimum_reads_per_ramp,
+        minimum_total_samples=minimum_total_samples,
+        minimum_valid_ramps=minimum_valid_ramps,
+        require_positive_signal=require_positive_signal,
+        sigma_clip=sigma_clip,
+        maximum_iterations=maximum_iterations,
+        rcond=rcond,
+    )
+
+    diagnostics["production_result"] = production_result
+
+    quality = production_result["QUALITY"]
+
+    flags = [
+        name
+        for name, bit in BRANDT_DQ.items()
+        if quality & bit
+    ]
+
+    print("\nProduction result")
+    print("-" * 65)
+    print("Success       :", production_result["SUCCESS"])
+    print("Quality       :", int(quality))
+    print("Quality flags :", flags)
+    print("Failure stage :", diagnostics["failure_stage"])
+
+    # ---------------------------------------------------------
+    # Plot the sample selection
+    # ---------------------------------------------------------
+
+    if plot:
+
+        fig, axes = plt.subplots(
+            2, 2,
+            figsize=(15, 10),
+        )
+
+        reads = np.arange(nreads)
+
+        for i in range(nramps):
+
+            axes[0, 0].plot(
+                reads,
+                ramps[i],
+                alpha=0.7,
+            )
+
+            axes[0, 1].plot(
+                reads,
+                signal[i],
+                alpha=0.7,
+            )
+
+            accepted = working_mask[i]
+
+            axes[0, 1].scatter(
+                reads[accepted],
+                signal[i, accepted],
+                s=8,
+                color="black",
+            )
+
+        axes[0, 0].axhline(
+            saturation,
+            color="red",
+            linestyle="--",
+            label="Saturation threshold",
+        )
+
+        axes[0, 0].set_title("Original calibration ramps")
+        axes[0, 0].set_ylabel("Signal [DN]")
+        axes[0, 0].legend()
+
+        axes[0, 1].set_title(
+            "Pedestal-subtracted ramps and accepted reads"
+        )
+
+        axes[0, 1].set_ylabel("Signal [DN]")
+
+        for name, stage in diagnostics["stages"].items():
+
+            axes[1, 0].plot(
+                np.arange(nramps),
+                stage["counts"],
+                marker="o",
+                label=name,
+            )
+
+        axes[1, 0].axhline(
+            minimum_reads_per_ramp,
+            color="red",
+            linestyle="--",
+        )
+
+        axes[1, 0].set_title("Sample accounting per ramp")
+        axes[1, 0].set_xlabel("Ramp index")
+        axes[1, 0].set_ylabel("Valid reads")
+        axes[1, 0].legend(fontsize=7)
+
+        axes[1, 1].imshow(
+            working_mask,
+            aspect="auto",
+            interpolation="nearest",
+            cmap="gray",
+            vmin=0,
+            vmax=1,
+        )
+
+        axes[1, 1].set_title("Final fitting mask")
+        axes[1, 1].set_ylabel("Ramp index")
+
+        for ax in [
+            axes[0, 0],
+            axes[0, 1],
+            axes[1, 1],
+        ]:
+            ax.set_xlabel("Read index")
+
+        fig.suptitle(
+            f"Pixel {pixel}: "
+            f"{diagnostics['failure_stage']}"
+        )
+
+        plt.tight_layout()
+        plt.show()
+
+    return diagnostics
 
 
+def print_linearity_diagnostic_summary(
+    outputs,
+    border=4,
+):
+
+    success = np.asarray(
+        outputs["SUCCESS"], dtype=bool
+    )
+
+    quality = outputs["QUALITY"]
+    stages = outputs["FAILSTAGE"]
+
+    active = np.ones(
+        success.shape, dtype=bool
+    )
+
+    if border > 0:
+        active[:border, :] = False
+        active[-border:, :] = False
+        active[:, :border] = False
+        active[:, -border:] = False
+
+    bpm = (
+        quality & BRANDT_DQ["INPUT_BPM"]
+    ) != 0
+
+    assessed = active & ~bpm
+    good = assessed & success
+    failed = assessed & ~success
+
+    n_assessed = np.count_nonzero(assessed)
+    n_good = np.count_nonzero(good)
+    n_failed = np.count_nonzero(failed)
+
+    print("\n" + "=" * 70)
+    print("BRANDT LINEARITY DIAGNOSTICS")
+    print("=" * 70)
+
+    print(
+        f"Active pixels       : "
+        f"{np.count_nonzero(active):,}"
+    )
+
+    print(
+        f"Active BPM pixels   : "
+        f"{np.count_nonzero(active & bpm):,}"
+    )
+
+    print(f"Assessed pixels     : {n_assessed:,}")
+    print(f"Successful fits     : {n_good:,}")
+    print(f"Failed fits         : {n_failed:,}")
+
+    if n_assessed:
+        print(
+            f"Success fraction    : "
+            f"{100*n_good/n_assessed:.6f}%"
+        )
+
+    print("\nFAILURE STAGES")
+    print("-" * 70)
+
+    for name, value in BRANDT_FAIL_STAGE.items():
+
+        if name in {"SUCCESS", "INPUT_BPM"}:
+            continue
+
+        count = np.count_nonzero(
+            failed & (stages == value)
+        )
+
+        fraction = (
+            100 * count / n_failed
+            if n_failed else 0.0
+        )
+
+        print(
+            f"{name:<30s}: "
+            f"{count:>10,d} "
+            f"({fraction:8.4f}%)"
+        )
+
+    diagnostic_keys = (
+        "NFINITE",
+        "NSATVALID",
+        "NINITVALID",
+        "NPOSVALID",
+        "NPREPVALID",
+        "NPLATVALID",
+        "NFINALVALID",
+        "NCLIPPED",
+        "NRAMPVALID",
+        "NRAMPEMPTY",
+        "FITRANK",
+        "NPARAM",
+        "FITCOND",
+        "FITMIN",
+        "FITMAX",
+        "FITFRAC",
+        "MAXDERIV",
+    )
+
+    for label, population in (
+        ("SUCCESSFUL PIXELS", good),
+        ("FAILED PIXELS", failed),
+    ):
+
+        print(f"\n{label}")
+        print("-" * 70)
+
+        print(
+            f"{'Diagnostic':<20s}"
+            f"{'Median':>14s}"
+            f"{'P95':>14s}"
+            f"{'P99':>14s}"
+        )
+
+        for key in diagnostic_keys:
+
+            values = outputs[key][population]
+            if key == "FITCOND":
+                n_inf = np.count_nonzero(np.isinf(values))
+                print(f"Infinite condition numbers: {n_inf:,}")
+            
+            values = values[np.isfinite(values)]
+
+            if key == "FITRANK":
+                values = values[values >= 0]
+
+            if key == "NPARAM":
+                values = values[values > 0]
+
+            if not values.size:
+                continue
+
+            p50, p95, p99 = np.percentile(
+                values,
+                [50, 95, 99],
+            )
+
+            print(
+                f"{key:<20s}"
+                f"{p50:14.6g}"
+                f"{p95:14.6g}"
+                f"{p99:14.6g}"
+            )
+
+    print("=" * 70)
+
+
+def estimate_optimal_minimum_reads(
+    calibration_ramps,
+    saturation_map,
+    *,
+    bad_pixel_map=None,
+    skip_initial_reads=2,
+    n_pedestal_reads=2,
+    saturation_fraction=0.95,
+    minimum_valid_ramps=2,
+    polynomial_terms=(2, 3, 4),
+    require_positive_signal=True,
+    candidate_min_reads=None,
+    target_success_fraction=0.995,
+    border=4,
+    block_rows=16,
+    show=True,
+    output_plot=None,
+):
+    """
+    Estimate a suitable minimum number of valid reads per ramp
+    for Brandt-style linearity calibration.
+
+    This function evaluates sample availability without performing
+    polynomial fitting.
+
+    Parameters
+    ----------
+    calibration_ramps : ndarray
+        Input 4D calibration data with shape
+        (nramps, nreads, ny, nx).
+
+    saturation_map : ndarray
+        Absolute saturation cutoff map in DN.
+
+    bad_pixel_map : ndarray, optional
+        Master bad-pixel map. Nonzero pixels are excluded.
+
+    skip_initial_reads : int
+        Number of initial reads excluded from fitting.
+
+    n_pedestal_reads : int
+        Number of initial reads used to estimate the pedestal.
+
+    saturation_fraction : float
+        Fraction of pedestal-subtracted saturation signal
+        permitted for linearity fitting.
+
+    minimum_valid_ramps : int
+        Minimum number of qualifying ramps required per pixel.
+
+    polynomial_terms : tuple
+        Shared nonlinear polynomial terms.
+
+    candidate_min_reads : array-like, optional
+        Candidate minimum-read thresholds to evaluate.
+
+    target_success_fraction : float
+        Desired fraction of assessed pixels satisfying the
+        sample-selection requirements.
+
+    border : int
+        Number of reference pixels excluded on each edge.
+
+    block_rows : int
+        Number of detector rows processed at a time.
+
+    show : bool
+        Display diagnostic plots.
+
+    output_plot : str, optional
+        Filename for saving the diagnostic plot.
+
+    Returns
+    -------
+    results : dict
+        Recommended minimum-read threshold, eligibility
+        statistics, and per-ramp valid-read count maps.
+
+    Notes
+    -----
+    This estimates preparation-stage eligibility only.
+    It does not guarantee successful polynomial fitting,
+    monotonicity, or the required linearity accuracy.
+    """
+
+    import numpy as np
+    import matplotlib.pyplot as plt
+    import warnings
+
+    # --------------------------------------------------------
+    # Validate inputs
+    # --------------------------------------------------------
+
+    if calibration_ramps.ndim != 4:
+        raise ValueError(
+            "calibration_ramps must have shape "
+            "(nramps, nreads, ny, nx)."
+        )
+
+    nramps, nreads, ny, nx = calibration_ramps.shape
+
+    saturation_map = np.asarray(saturation_map)
+
+    if saturation_map.shape != (ny, nx):
+        raise ValueError("Invalid saturation map shape.")
+
+    if not 1 <= minimum_valid_ramps <= nramps:
+        raise ValueError("Invalid minimum_valid_ramps.")
+
+    if not 1 <= n_pedestal_reads <= nreads:
+        raise ValueError("Invalid n_pedestal_reads.")
+
+    if not 0 <= skip_initial_reads < nreads:
+        raise ValueError("Invalid skip_initial_reads.")
+
+    if not 0 < saturation_fraction <= 1:
+        raise ValueError("Invalid saturation_fraction.")
+
+    if not 0 < target_success_fraction <= 1:
+        raise ValueError("Invalid target_success_fraction.")
+
+    if block_rows < 1:
+        raise ValueError("block_rows must be positive.")
+
+    if border < 0 or 2 * border >= min(ny, nx):
+        raise ValueError("Invalid detector border.")
+
+    if bad_pixel_map is None:
+        bpm = np.zeros((ny, nx), dtype=bool)
+    else:
+        bpm = np.asarray(bad_pixel_map, dtype=bool)
+
+        if bpm.shape != (ny, nx):
+            raise ValueError("Invalid bad-pixel map shape.")
+
+    # --------------------------------------------------------
+    # Candidate thresholds
+    # --------------------------------------------------------
+
+    max_possible_reads = nreads - skip_initial_reads
+
+    if candidate_min_reads is None:
+
+        candidate_min_reads = np.arange(
+            4,
+            max_possible_reads + 1,
+        )
+
+    else:
+
+        candidate_min_reads = np.unique(
+            np.asarray(candidate_min_reads, dtype=int)
+        )
+
+    candidate_min_reads = candidate_min_reads[
+        (candidate_min_reads >= 2)
+        & (candidate_min_reads <= max_possible_reads)
+    ]
+
+    if candidate_min_reads.size == 0:
+        raise ValueError("No valid candidate thresholds.")
+
+    # --------------------------------------------------------
+    # Active detector mask
+    # --------------------------------------------------------
+
+    active = np.ones((ny, nx), dtype=bool)
+
+    if border > 0:
+
+        active[:border, :] = False
+        active[-border:, :] = False
+        active[:, :border] = False
+        active[:, -border:] = False
+
+    assessed = active & ~bpm
+
+    valid_saturation = (
+        np.isfinite(saturation_map)
+        & (saturation_map > 0)
+    )
+
+    n_assessed = np.count_nonzero(assessed)
+
+    if n_assessed == 0:
+        raise ValueError("No assessed detector pixels.")
+
+    # --------------------------------------------------------
+    # Allocate valid-read count maps
+    # --------------------------------------------------------
+
+    count_dtype = (
+        np.uint16
+        if nreads <= np.iinfo(np.uint16).max
+        else np.uint32
+    )
+
+    valid_read_counts = np.zeros(
+        (nramps, ny, nx),
+        dtype=count_dtype,
+    )
+
+    print("=" * 70)
+    print("MINIMUM-READ THRESHOLD ESTIMATION")
+    print("=" * 70)
+
+    print(f"Input ramps        : {nramps}")
+    print(f"Reads per ramp     : {nreads}")
+    print(f"Detector shape     : {ny} x {nx}")
+    print(f"Assessed pixels    : {n_assessed:,}")
+    print(f"Minimum ramps      : {minimum_valid_ramps}")
+    print(f"Saturation fraction: {saturation_fraction}")
+    print(
+        f"Target eligibility : "
+        f"{100 * target_success_fraction:.3f}%"
+    )
+
+    # --------------------------------------------------------
+    # Process input data in row blocks
+    # --------------------------------------------------------
+
+    for y0 in range(0, ny, block_rows):
+
+        y1 = min(y0 + block_rows, ny)
+
+        block = np.asarray(
+            calibration_ramps[:, :, y0:y1, :],
+            dtype=np.float32,
+        )
+
+        sat_block = saturation_map[y0:y1, :]
+
+        # Estimate pedestal independently for each ramp.
+        with warnings.catch_warnings():
+
+            warnings.filterwarnings(
+                "ignore",
+                message="All-NaN slice encountered",
+                category=RuntimeWarning,
+            )
+
+            pedestal = np.nanmedian(
+                block[:, :n_pedestal_reads],
+                axis=1,
+            )
+
+        # Pedestal-subtracted signal
+        signal = block - pedestal[:, None, :, :]
+
+        # Pedestal-subtracted saturation limit
+        usable_limit = saturation_fraction * (
+            sat_block[None, :, :] - pedestal
+        )
+
+        valid_limit = (
+            np.isfinite(usable_limit)
+            & (usable_limit > 0)
+        )
+
+        # Reject the first saturated or nonfinite read
+        # and all subsequent reads.
+        rejected = (
+            ~np.isfinite(signal)
+            | (
+                signal
+                >= usable_limit[:, None, :, :]
+            )
+        )
+
+        rejected = np.logical_or.accumulate(
+            rejected,
+            axis=1,
+        )
+
+        valid = (
+            ~rejected
+            & valid_limit[:, None, :, :]
+            & np.isfinite(block)
+        )
+
+        # Exclude initial reads
+        valid[:, :skip_initial_reads] = False
+
+        # Require nonnegative pedestal-subtracted signal
+        if require_positive_signal:
+
+            valid &= signal >= 0
+
+        # Count usable reads per ramp and pixel
+        counts = np.count_nonzero(
+            valid,
+            axis=1,
+        )
+
+        valid_read_counts[:, y0:y1, :] = counts
+
+    # --------------------------------------------------------
+    # Evaluate all candidate thresholds
+    # --------------------------------------------------------
+
+    eligible_counts = []
+    eligible_fractions = []
+    retained_samples = []
+    median_valid_ramps = []
+
+    n_terms = len(polynomial_terms)
+
+    for threshold in candidate_min_reads:
+
+        qualifying = (
+            valid_read_counts >= threshold
+        )
+
+        n_valid_ramps = np.count_nonzero(
+            qualifying,
+            axis=0,
+        )
+
+        n_samples = np.sum(
+            valid_read_counts,
+            axis=0,
+            where=qualifying,
+            dtype=np.int32,
+        )
+
+        # Number of parameters in compact design matrix
+        n_parameters = (
+            n_terms + 2 * n_valid_ramps
+        )
+
+        # Match the implicit minimum-total-samples default
+        minimum_total_samples = (
+            threshold * minimum_valid_ramps
+        )
+
+        eligible = (
+            assessed
+            & valid_saturation
+            & (n_valid_ramps >= minimum_valid_ramps)
+            & (n_samples >= minimum_total_samples)
+            & (n_samples > n_parameters)
+        )
+
+        count = np.count_nonzero(eligible)
+
+        eligible_counts.append(count)
+
+        eligible_fractions.append(
+            count / n_assessed
+        )
+
+        retained_samples.append(
+            np.median(n_samples[eligible])
+            if count > 0 else np.nan
+        )
+
+        median_valid_ramps.append(
+            np.median(n_valid_ramps[eligible])
+            if count > 0 else np.nan
+        )
+
+    eligible_counts = np.asarray(eligible_counts)
+
+    eligible_fractions = np.asarray(
+        eligible_fractions
+    )
+
+    retained_samples = np.asarray(retained_samples)
+
+    median_valid_ramps = np.asarray(
+        median_valid_ramps
+    )
+
+    # --------------------------------------------------------
+    # Recommend largest threshold meeting target
+    # --------------------------------------------------------
+
+    acceptable = (
+        eligible_fractions >= target_success_fraction
+    )
+
+    target_met = np.any(acceptable)
+
+    if target_met:
+
+        recommended_index = np.flatnonzero(
+            acceptable
+        )[-1]
+
+    else:
+
+        # If the target is unattainable, select the largest
+        # threshold providing the maximum eligibility.
+        best_fraction = np.max(eligible_fractions)
+
+        recommended_index = np.flatnonzero(
+            eligible_fractions == best_fraction
+        )[-1]
+
+    recommended_min_reads = int(
+        candidate_min_reads[recommended_index]
+    )
+
+    # --------------------------------------------------------
+    # Print results
+    # --------------------------------------------------------
+
+    print("\n" + "-" * 78)
+
+    print(
+        f"{'Min reads':>10s}"
+        f"{'Eligible pixels':>18s}"
+        f"{'Eligible [%]':>15s}"
+        f"{'Median ramps':>15s}"
+        f"{'Median samples':>18s}"
+    )
+
+    print("-" * 78)
+
+    for i, threshold in enumerate(candidate_min_reads):
+
+        marker = (
+            " <-- Recommended"
+            if i == recommended_index else ""
+        )
+
+        print(
+            f"{threshold:10d}"
+            f"{eligible_counts[i]:18,d}"
+            f"{100 * eligible_fractions[i]:15.4f}"
+            f"{median_valid_ramps[i]:15.1f}"
+            f"{retained_samples[i]:18.1f}"
+            f"{marker}"
+        )
+
+    print("\n" + "=" * 70)
+
+    print(
+        f"Recommended minimum reads : "
+        f"{recommended_min_reads}"
+    )
+
+    print(
+        f"Estimated eligible pixels : "
+        f"{eligible_counts[recommended_index]:,}"
+    )
+
+    print(
+        f"Estimated eligibility     : "
+        f"{100 * eligible_fractions[recommended_index]:.4f}%"
+    )
+
+    print(f"Target achieved           : {target_met}")
+
+    print(
+        f"Implicit minimum samples  : "
+        f"{recommended_min_reads * minimum_valid_ramps}"
+    )
+
+    if not target_met:
+
+        print(
+            "WARNING: No candidate threshold meets "
+            "the requested eligibility target."
+        )
+
+    print("=" * 70)
+
+    # --------------------------------------------------------
+    # Diagnostic plots
+    # --------------------------------------------------------
+
+    if show or output_plot is not None:
+
+        fig, axes = plt.subplots(
+            1, 3,
+            figsize=(17, 5),
+        )
+
+        # Eligibility versus minimum reads
+        ax = axes[0]
+
+        ax.plot(
+            candidate_min_reads,
+            100 * eligible_fractions,
+            "o-",
+            markersize=3,
+        )
+
+        ax.axhline(
+            100 * target_success_fraction,
+            color="red",
+            linestyle="--",
+            label="Target",
+        )
+
+        ax.axvline(
+            recommended_min_reads,
+            color="green",
+            linestyle="--",
+            label=f"Recommended = {recommended_min_reads}",
+        )
+
+        ax.set_xlabel("Minimum reads per ramp")
+        ax.set_ylabel("Eligible pixels [%]")
+        ax.set_title("Calibration eligibility")
+        ax.legend()
+        ax.grid(alpha=0.3)
+
+        # Median retained samples
+        ax = axes[1]
+
+        ax.plot(
+            candidate_min_reads,
+            retained_samples,
+            "o-",
+            markersize=3,
+        )
+
+        ax.axvline(
+            recommended_min_reads,
+            color="green",
+            linestyle="--",
+        )
+
+        ax.set_xlabel("Minimum reads per ramp")
+        ax.set_ylabel("Median retained samples")
+        ax.set_title("Available fitting samples")
+        ax.grid(alpha=0.3)
+
+        # Maximum threshold supported by each pixel
+        sorted_counts = np.sort(
+            valid_read_counts,
+            axis=0,
+        )
+
+        supported_threshold = sorted_counts[
+            -minimum_valid_ramps
+        ].astype(np.float32)
+
+        supported_threshold[
+            ~assessed | ~valid_saturation
+        ] = np.nan
+
+        ax = axes[2]
+
+        im = ax.imshow(
+            supported_threshold,
+            origin="lower",
+            cmap="viridis",
+            vmin=0,
+            vmax=max_possible_reads,
+        )
+
+        ax.set_title(
+            "Supported minimum-read threshold"
+        )
+
+        ax.set_xlabel("Detector X")
+        ax.set_ylabel("Detector Y")
+
+        fig.colorbar(
+            im,
+            ax=ax,
+            label="Number of valid reads",
+        )
+
+        fig.tight_layout()
+
+        if output_plot is not None:
+
+            fig.savefig(
+                output_plot,
+                dpi=200,
+                bbox_inches="tight",
+            )
+
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
+
+    # --------------------------------------------------------
+    # Return diagnostic results
+    # --------------------------------------------------------
+
+    return {
+        "recommended_min_reads": recommended_min_reads,
+        "target_met": bool(target_met),
+        "candidate_min_reads": candidate_min_reads,
+        "eligible_counts": eligible_counts,
+        "eligible_fractions": eligible_fractions,
+        "median_retained_samples": retained_samples,
+        "median_valid_ramps": median_valid_ramps,
+        "valid_read_counts": valid_read_counts,
+        "assessed_mask": assessed,
+        "n_assessed": n_assessed,
+    }
 
