@@ -191,6 +191,7 @@ class SpectralExtractOptimal(BasePrimitive):
             if lflat_path is not None:
                 self.action.args.ccddata.header['LFLATFIL'] = (
                     os.path.basename(lflat_path), 'lenslet flat applied')
+                self.action.args.ccddata.header.add_history('Lenslet flat correction applied.')
             for key, card in scbasic.lsf_header_cards(
                     rmat_opt, ifsmode, FLUX_SHAPE_3D[0], calib_dirs,
                     logger=self.logger).items():
@@ -252,9 +253,13 @@ class SpectralExtractOptimal(BasePrimitive):
 
             self.action.args.ccddata.data = A_opt
             self.action.args.ccddata.header.update(final_header)
-            self.action.args.ccddata.header['HISTORY'] = 'WCS keywords updated (purely linear).'
-            self.action.args.ccddata.header['HISTORY'] = (f'Optimal extraction performed using {os.path.basename(rmat_opt)}')
-            
+            self.action.args.ccddata.header['SPECEXT'] = (True, 'Spectral extraction performed')
+            self.action.args.ccddata.header['EXTMETH'] = ('OPT', 'Spectral extraction method')
+            self.action.args.ccddata.header['WCSUPDAT'] = (True, 'WCS keywords updated')
+            self.action.args.ccddata.header['WCSTYPE'] = ('LINEAR', 'WCS transformation type')
+            self.action.args.ccddata.header.add_history('Optimal extraction completed.')
+            if rmat_opt is not None:
+                self.action.args.ccddata.header['EXTFILE'] = (os.path.basename(mat_opt),'Spectral extraction calibration file')
             scales_fits_writer(ccddata = opt_rslt,
                 table=self.action.args.table,
                 output_file=self.action.args.name,
