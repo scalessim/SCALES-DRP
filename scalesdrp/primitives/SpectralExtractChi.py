@@ -269,8 +269,14 @@ class SpectralExtractChi(BasePrimitive):
                         + (f", warnings {cq_warned}" if cq_warned else ""))
                 else:
                     self.action.args.ccddata.header['QCFLAG'] = ('BAD', 'QC failed to run')
-                self.action.args.ccddata.header['HISTORY'] = (f'chi_square extraction performed using {os.path.basename(rmat_chi)}')
-                self.action.args.ccddata.header['HISTORY'] = 'WCS keywords updated (purely linear).'
+
+                self.action.args.ccddata.header['SPECEXT'] = (True, 'Spectral extraction performed')
+                self.action.args.ccddata.header['EXTMETH'] = ('CHI2', 'Spectral extraction method')
+                self.action.args.ccddata.header['WCSUPDAT'] = (True, 'WCS keywords updated')
+                self.action.args.ccddata.header['WCSTYPE'] = ('LINEAR', 'WCS transformation type')
+                self.action.args.ccddata.header.add_history('Chi-square based extraction completed.')
+                 if rmat_chi is not None:
+                    self.action.args.ccddata.header['EXTFILE'] = (os.path.basename(rmat_chi),'Spectral extraction calibration file')
 
                 chi_rslt = CCDData(
                     data=Amp_chi_square,
