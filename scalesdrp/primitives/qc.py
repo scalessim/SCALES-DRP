@@ -4,7 +4,8 @@ See QC_indicators_proposal.md (DRP_testing) for the indicator definitions.
 """
 import numpy as np
 import astropy.io.fits as pyfits
-
+from pathlib import Path
+import os
 
 def _robust_rms(v, nsig=5.0):
     """RMS after clipping |v - median| > nsig * 1.4826 MAD. Returns (rms, outlier fraction)."""
@@ -902,3 +903,1124 @@ def mono_qc(*, lams, fitarr, posarr=None, band=None, n_gfail=None, res=None, sre
     cards, failed, warned = _flag_cards('MQ', MQ_HARD, MQ_WARN, c.fail, c.warn)
     cards.update(c.vals)
     return cards, failed, warned
+
+def update_linearity_improvement_header(
+    header,
+    raw_cube,
+    corrected_cube,
+    fullwell_fraction,
+    *,
+    good_read_mask=None,
+    bpm=None,
+    linearity_file=None,
+    reference_range=(0.10, 0.30),
+    assessment_range=(0.60, 0.90),
+    min_pairs=3,
+    tolerance=0.01,
+    min_reference_rate=0.0,
+    min_assessed_pixels=100,
+    border=4,
+    block_rows=32,
+    print_summary=True,
+):
+    """
+    Estimate linearity improvement using consecutive
+    read differences without additional ramp fitting.
+
+    Parameters
+    ----------
+    header : astropy.io.fits.Header
+        FITS header updated in place.
+
+    raw_cube : ndarray, 3D
+        Detector cube before linearity correction.
+
+    corrected_cube : ndarray, 3D
+        Detector cube after linearity correction.
+
+    fullwell_fraction : ndarray, 3D
+        Full-well fraction calculated from the original
+        detector cube.
+
+    good_read_mask : ndarray, 3D, optional
+        True for usable reads. Saturated and otherwise
+        rejected reads should be False.
+
+    bpm : ndarray, 2D, optional
+        Master bad pixel map.
+
+    linearity_file : linearity calibration file name.
+
+    reference_range : tuple
+        Low-signal reference full-well interval.
+
+    assessment_range : tuple
+        High-signal assessment full-well interval.
+
+    min_pairs : int
+        Minimum valid read differences in each interval.
+
+    tolerance : float
+        Relative rate deviation tolerance.
+
+    min_reference_rate : float
+        Minimum positive reference signal in DN/read.
+
+    min_assessed_pixels : int
+        Minimum number of pixels required for assessment.
+
+    border : int
+        Reference pixel border width.
+
+    block_rows : int
+        Number of detector rows processed at a time.
+
+    Returns
+    -------
+    dict
+        Linearity improvement statistics.
+
+    Notes
+    -----
+    Assumes uniform read spacing and approximately
+    constant illumination during the exposure.
+
+    This is a read-difference-based linearity diagnostic,
+    not the formal RF-03 ramp-fitting verification.
+    """
+
+    import numpy as np
+    import warnings
+
+    keys = (
+        "LINDEVBF",
+        "LINDEVAF",
+        "LINIMP",
+        "LINIMFR",
+        "LIN1PBF",
+        "LIN1PAF",
+        "LINQCN",
+    )
+
+    # Initialize keywords so that unavailable QC
+    # cannot be confused with a successful assessment.
+
+    for key in keys:
+        header[key] = "N/A"
+
+    header["LINQCST"] = "N/A"
+
+    def unavailable(reason):
+
+        if print_summary:
+            print(f"Linearity improvement QC: {reason}")
+
+        return {
+            "available": False,
+            "reason": reason,
+        }
+
+    raw = np.asarray(raw_cube)
+    corrected = np.asarray(corrected_cube)
+    fraction = np.asarray(fullwell_fraction)
+
+    if (
+        raw.ndim != 3
+        or corrected.shape != raw.shape
+        or fraction.shape != raw.shape
+    ):
+        return unavailable("Invalid input cube shapes")
+
+    nreads, ny, nx = raw.shape
+
+    if (
+        min_pairs < 1
+        or block_rows < 1
+        or border < 0
+        or 2 * border >= min(ny, nx)
+    ):
+        return unavailable("Invalid QC parameters")
+
+    if nreads < 2 * min_pairs + 1:
+        return unavailable("Insufficient reads")
+
+    # --------------------------------------------------
+    # 1. Eligible detector pixels
+    # --------------------------------------------------
+
+    eligible = np.zeros((ny, nx), dtype=bool)
+
+    eligible[
+        border:ny-border,
+        border:nx-border
+    ] = True
+
+    if bpm is not None:
+
+        bpm = np.asarray(bpm)
+
+        if bpm.shape != (ny, nx):
+            return unavailable("Invalid BPM shape")
+
+        eligible &= (bpm == 0)
+
+    coefficient_file = Path(linearity_file)
+    
+    with pyfits.open(linearity_file, memmap=False) as hdul:
+        lin_suc = hdul["SUCCESS"].data.copy()
+    
+    success = np.asarray(lin_suc, dtype=bool)
+    if success.shape != (ny, nx):
+        return unavailable("Invalid SUCCESS shape")
+
+        eligible &= np.isfinite(success) & (success != 0)
+
+    if good_read_mask is not None:
+
+        good_read_mask = np.asarray(
+            good_read_mask, dtype=bool
+        )
+
+        if good_read_mask.shape != raw.shape:
+            return unavailable("Invalid good-read mask")
+
+    # Output maps.
+
+    deviation_before = np.full(
+        (ny, nx), np.nan, dtype=np.float32
+    )
+
+    deviation_after = np.full(
+        (ny, nx), np.nan, dtype=np.float32
+    )
+
+    # --------------------------------------------------
+    # 2. Process detector in row blocks
+    # --------------------------------------------------
+
+    for y0 in range(border, ny-border, block_rows):
+
+        y1 = min(y0 + block_rows, ny-border)
+
+        raw_block = raw[:, y0:y1, :].astype(
+            np.float64
+        )
+
+        corrected_block = corrected[
+            :, y0:y1, :
+        ].astype(np.float64)
+
+        frac_block = fraction[:, y0:y1, :]
+
+        # Consecutive read differences in DN/read.
+
+        d_before = np.diff(raw_block, axis=0)
+
+        d_after = np.diff(corrected_block, axis=0)
+
+        valid = (
+            np.isfinite(d_before)
+            & np.isfinite(d_after)
+            & np.isfinite(frac_block[:-1])
+            & np.isfinite(frac_block[1:])
+        )
+
+        if good_read_mask is not None:
+
+            good = good_read_mask[:, y0:y1, :]
+
+            valid &= good[:-1] & good[1:]
+
+        valid &= eligible[y0:y1, :][None, :, :]
+
+        # Require both reads of a pair to lie inside
+        # the selected full-well interval.
+
+        ref_mask = (
+            valid
+            & (frac_block[:-1] >= reference_range[0])
+            & (frac_block[:-1] <= reference_range[1])
+            & (frac_block[1:] >= reference_range[0])
+            & (frac_block[1:] <= reference_range[1])
+        )
+
+        high_mask = (
+            valid
+            & (frac_block[:-1] >= assessment_range[0])
+            & (frac_block[:-1] <= assessment_range[1])
+            & (frac_block[1:] >= assessment_range[0])
+            & (frac_block[1:] <= assessment_range[1])
+        )
+
+        n_ref = np.sum(ref_mask, axis=0)
+        n_high = np.sum(high_mask, axis=0)
+
+        # --------------------------------------------------
+        # 3. Reference and high-signal rates
+        # --------------------------------------------------
+
+        with warnings.catch_warnings():
+
+            warnings.simplefilter(
+                "ignore", category=RuntimeWarning
+            )
+
+            ref_before = np.nanmedian(
+                np.where(ref_mask, d_before, np.nan),
+                axis=0,
+            )
+
+            ref_after = np.nanmedian(
+                np.where(ref_mask, d_after, np.nan),
+                axis=0,
+            )
+
+            high_before = np.nanmedian(
+                np.where(high_mask, d_before, np.nan),
+                axis=0,
+            )
+
+            high_after = np.nanmedian(
+                np.where(high_mask, d_after, np.nan),
+                axis=0,
+            )
+
+        assess = (
+            eligible[y0:y1, :]
+            & (n_ref >= min_pairs)
+            & (n_high >= min_pairs)
+            & np.isfinite(ref_before)
+            & np.isfinite(ref_after)
+            & np.isfinite(high_before)
+            & np.isfinite(high_after)
+            & (ref_before > max(min_reference_rate, 0))
+            & (ref_after > max(min_reference_rate, 0))
+        )
+
+        with np.errstate(
+            divide="ignore", invalid="ignore"
+        ):
+
+            dev_before = np.abs(
+                high_before / ref_before - 1.0
+            )
+
+            dev_after = np.abs(
+                high_after / ref_after - 1.0
+            )
+
+        assess &= (
+            np.isfinite(dev_before)
+            & np.isfinite(dev_after)
+        )
+
+        deviation_before[y0:y1, :] = np.where(
+            assess, dev_before, np.nan
+        )
+
+        deviation_after[y0:y1, :] = np.where(
+            assess, dev_after, np.nan
+        )
+
+    # --------------------------------------------------
+    # 4. Detector-level statistics
+    # --------------------------------------------------
+
+    valid_pixels = (
+        np.isfinite(deviation_before)
+        & np.isfinite(deviation_after)
+    )
+
+    n_assessed = int(np.count_nonzero(valid_pixels))
+
+    header["LINQCN"] = (
+        n_assessed,
+        "Pixels assessed for linearity improvement",
+    )
+
+    if n_assessed < min_assessed_pixels:
+
+        header["LINQCST"] = "INSUFF"
+
+        return unavailable(
+            "Insufficient pixels reaching signal ranges"
+        )
+
+    before = deviation_before[valid_pixels]
+    after = deviation_after[valid_pixels]
+
+    median_before = float(np.median(before))
+    median_after = float(np.median(after))
+
+    improvement = (
+        1.0 - median_after / median_before
+        if median_before > 0
+        else "N/A"
+    )
+
+    improved_fraction = float(
+        np.mean(after < before)
+    )
+
+    within_before = float(
+        np.mean(before <= tolerance)
+    )
+
+    within_after = float(
+        np.mean(after <= tolerance)
+    )
+
+    # --------------------------------------------------
+    # 5. Update FITS header
+    # --------------------------------------------------
+
+    header["LINDEVBF"] = (
+        median_before,
+        "Median rate deviation before correction",
+    )
+
+    header["LINDEVAF"] = (
+        median_after,
+        "Median rate deviation after correction",
+    )
+
+    header["LINIMP"] = (
+        improvement,
+        "Fractional reduction in median rate deviation",
+    )
+
+    header["LINIMFR"] = (
+        improved_fraction,
+        "Fraction of pixels with reduced deviation",
+    )
+
+    header["LIN1PBF"] = (
+        within_before,
+        "Fraction within tolerance before correction",
+    )
+
+    header["LIN1PAF"] = (
+        within_after,
+        "Fraction within tolerance after correction",
+    )
+
+    header["LINQCST"] = (
+        "COMPLETE",
+        "Read-difference linearity QC status",
+    )
+
+    # Record the assessment configuration.
+
+    header["LINRFLO"] = float(reference_range[0])
+    header["LINRFHI"] = float(reference_range[1])
+    header["LINASLO"] = float(assessment_range[0])
+    header["LINASHI"] = float(assessment_range[1])
+    header["LINQTOL"] = float(tolerance)
+
+    # --------------------------------------------------
+    # 6. Print summary
+    # --------------------------------------------------
+
+    if print_summary:
+
+        print("\n" + "=" * 65)
+        print("LINEARITY CORRECTION IMPROVEMENT")
+        print("=" * 65)
+
+        print(f"Assessed pixels      : {n_assessed:,}")
+
+        print(
+            f"Deviation before     : "
+            f"{100 * median_before:.6f}%"
+        )
+
+        print(
+            f"Deviation after      : "
+            f"{100 * median_after:.6f}%"
+        )
+
+        if isinstance(improvement, float):
+
+            print(
+                f"Overall improvement  : "
+                f"{100 * improvement:.6f}%"
+            )
+
+        print(
+            f"Pixels improved      : "
+            f"{100 * improved_fraction:.6f}%"
+        )
+
+        print(
+            f"Within tolerance BF  : "
+            f"{100 * within_before:.6f}%"
+        )
+
+        print(
+            f"Within tolerance AF  : "
+            f"{100 * within_after:.6f}%"
+        )
+
+    return {
+        "available": True,
+        "n_assessed": n_assessed,
+        "median_before": median_before,
+        "median_after": median_after,
+        "improvement_fraction": improvement,
+        "improved_pixel_fraction": improved_fraction,
+        "within_before": within_before,
+        "within_after": within_after,
+        "deviation_before": deviation_before,
+        "deviation_after": deviation_after,
+        "valid_mask": valid_pixels,
+    }
+
+def calculate_fullwell_fraction(
+    raw_cube,
+    sat_map,
+    pedestal=None,
+    n_pedestal_reads=2
+):
+    """
+    Calculate the fraction of the saturation signal
+    reached by each read of each pixel.
+
+    Parameters
+    ----------
+    raw_cube : ndarray
+        3D ramp before linearity correction.
+
+    sat_map : ndarray
+        Existing 2D saturation threshold map in DN.
+
+    pedestal : ndarray, optional
+        Pedestal image in the same DN reference system.
+
+    Returns
+    -------
+    fraction : ndarray
+        3D saturation signal fraction cube.
+    """
+
+    cube = np.asarray(raw_cube, dtype=np.float32)
+    sat_map = np.asarray(sat_map, dtype=np.float32)
+
+    if cube.ndim != 3:
+        raise ValueError("Expected a 3D ramp cube.")
+
+    if sat_map.shape != cube.shape[1:]:
+        raise ValueError("Saturation map shape mismatch.")
+
+    if pedestal is None:
+        pedestal = np.nanmedian(
+            cube[:n_pedestal_reads],
+            axis=0
+        )
+
+    pedestal = np.asarray(
+        pedestal, dtype=np.float32
+    )
+
+    if pedestal.shape != sat_map.shape:
+        raise ValueError("Pedestal shape mismatch.")
+
+    capacity = sat_map - pedestal
+
+    valid = (
+        np.isfinite(capacity)
+        & (capacity > 0)
+    )
+
+    fraction = np.empty_like(
+        cube, dtype=np.float32
+    )
+
+    np.subtract(
+        cube,
+        pedestal[None, :, :],
+        out=fraction
+    )
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+
+        np.divide(
+            fraction,
+            capacity[None, :, :],
+            out=fraction,
+            where=valid[None, :, :]
+        )
+
+    fraction[:, ~valid] = np.nan
+
+    return fraction
+
+
+
+def plot_pixel_ramp_verification(
+    raw_cube,
+    corrected_cube,
+    sat_map,
+    fullwell_fraction,
+    good_read_mask,
+    selected_pixels,
+    *,
+    total_exptime,
+    rf03_file30,
+    rf03_file50,
+    output_dir="RF03_pixel_diagnostics",
+    show=False
+):
+    """
+    Examine individual detector pixel responses for RF-03
+    ramp-linearity verification.
+
+    Parameters
+    ----------
+    raw_cube : ndarray
+        Reference-corrected ramp before linearity correction.
+
+    corrected_cube : ndarray
+        Ramp after linearity correction.
+
+    sat_map : ndarray
+        Existing 2D saturation threshold map in DN.
+
+    fullwell_fraction : ndarray
+        Estimated signal fraction for each read and pixel.
+
+    good_read_mask : ndarray
+        Boolean mask of usable reads before jump detection.
+
+    selected_pixels : dict
+        Dictionary of pixel populations containing (x, y)
+        coordinates.
+
+    total_exptime : float
+        Total ramp exposure time in seconds.
+
+    rf03_file30 : str
+        RF-03 verification FITS file using a 30% reference.
+
+    rf03_file50 : str
+        RF-03 verification FITS file using a 50% reference.
+
+    output_dir : str
+        Directory for diagnostic figures.
+
+    show : bool
+        Display figures interactively.
+
+    Returns
+    -------
+    results : list of dict
+        Per-pixel diagnostic measurements.
+    """
+
+    import os
+    import numpy as np
+    import matplotlib.pyplot as plt
+    from astropy.io import fits
+
+    raw_cube = np.asarray(raw_cube)
+    corrected_cube = np.asarray(corrected_cube)
+    sat_map = np.asarray(sat_map)
+    fullwell_fraction = np.asarray(fullwell_fraction)
+    good_read_mask = np.asarray(good_read_mask, dtype=bool)
+
+    if raw_cube.ndim != 3:
+        raise ValueError("Expected a 3D ramp cube.")
+
+    if corrected_cube.shape != raw_cube.shape:
+        raise ValueError("Raw and corrected cube shape mismatch.")
+
+    if fullwell_fraction.shape != raw_cube.shape:
+        raise ValueError("Full-well fraction shape mismatch.")
+
+    if good_read_mask.shape != raw_cube.shape:
+        raise ValueError("Good-read mask shape mismatch.")
+
+    n_reads, ny, nx = raw_cube.shape
+
+    if sat_map.shape != (ny, nx):
+        raise ValueError("Saturation map shape mismatch.")
+
+    if n_reads < 2:
+        raise ValueError("At least two reads are required.")
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Same timing convention as the current ramp_fit().
+    dt = float(total_exptime) / n_reads
+
+    if not np.isfinite(dt) or dt <= 0:
+        raise ValueError("Invalid read interval.")
+
+    reads = np.arange(n_reads)
+    times = (reads + 0.5) * dt
+
+    levels30 = [40, 50, 60, 70, 80, 90]
+    levels50 = [60, 70, 80, 90]
+
+    threshold_colors = {
+        0.30: "tab:green",
+        0.50: "tab:orange",
+        0.90: "tab:red"
+    }
+
+    results = []
+
+    with fits.open(rf03_file30) as h30, \
+         fits.open(rf03_file50) as h50:
+
+        for population, coordinates in selected_pixels.items():
+
+            for x, y in coordinates:
+
+                x, y = int(x), int(y)
+
+                if not (0 <= x < nx and 0 <= y < ny):
+                    print(f"Skipping invalid pixel ({x}, {y})")
+                    continue
+
+                # ------------------------------------------
+                # Extract individual pixel response
+                # ------------------------------------------
+
+                raw = raw_cube[:, y, x].astype(float)
+
+                corrected = corrected_cube[:, y, x].astype(
+                    float
+                )
+
+                fw = fullwell_fraction[:, y, x].astype(float)
+
+                good = (
+                    good_read_mask[:, y, x]
+                    & np.isfinite(raw)
+                    & np.isfinite(corrected)
+                    & np.isfinite(fw)
+                )
+
+                rejected = ~good
+
+                sat_dn = float(sat_map[y, x])
+
+                if np.count_nonzero(good) < 2:
+                    print(f"Insufficient reads at ({x}, {y})")
+                    continue
+
+                # ------------------------------------------
+                # Consecutive read differences
+                # ------------------------------------------
+
+                raw_diff = np.diff(raw)
+                corrected_diff = np.diff(corrected)
+
+                raw_rate = raw_diff / dt
+                corrected_rate = corrected_diff / dt
+
+                pair_good = (
+                    good[1:]
+                    & good[:-1]
+                    & np.isfinite(raw_rate)
+                    & np.isfinite(corrected_rate)
+                )
+
+                fw_mid = 0.5 * (fw[1:] + fw[:-1])
+
+                # ------------------------------------------
+                # Determine signal threshold crossings
+                # ------------------------------------------
+
+                threshold_reads = {}
+
+                for level in [0.30, 0.50, 0.90]:
+
+                    crossing = np.flatnonzero(
+                        np.isfinite(fw) & (fw >= level)
+                    )
+
+                    threshold_reads[level] = (
+                        int(crossing[0])
+                        if crossing.size > 0
+                        else None
+                    )
+
+                # ------------------------------------------
+                # Diagnostic low-signal reference fit
+                # ------------------------------------------
+                # This is an independent OLS diagnostic,
+                # not the production Brandt GLS slope.
+
+                ref_mask = (
+                    good
+                    & (fw <= 0.30)
+                )
+
+                crossing = np.flatnonzero(
+                    np.isfinite(fw) & (fw > 0.30)
+                )
+
+                if crossing.size:
+                    ref_mask[crossing[0]:] = False
+
+                if np.count_nonzero(ref_mask) < 2:
+                    print(
+                        f"Insufficient reference reads "
+                        f"at ({x}, {y})"
+                    )
+                    continue
+
+                ref_slope, ref_intercept = np.polyfit(
+                    times[ref_mask],
+                    corrected[ref_mask],
+                    1
+                )
+
+                reference_model = (
+                    ref_intercept + ref_slope * times
+                )
+
+                residuals = corrected - reference_model
+
+                # ------------------------------------------
+                # Actual production ramp slope ratios
+                # ------------------------------------------
+
+                ratio30 = np.array([
+                    h30[f"RATIO{level}"].data[y, x]
+                    for level in levels30
+                ], dtype=float)
+
+                ratio50 = np.array([
+                    h50[f"RATIO{level}"].data[y, x]
+                    for level in levels50
+                ], dtype=float)
+
+                dev30 = (ratio30 - 1.0) * 100.0
+                dev50 = (ratio50 - 1.0) * 100.0
+
+                # ------------------------------------------
+                # Mean count rates in different intervals
+                # ------------------------------------------
+
+                rate_intervals = {}
+
+                intervals = [
+                    (0.00, 0.30),
+                    (0.30, 0.50),
+                    (0.50, 0.90)
+                ]
+
+                for low, high in intervals:
+
+                    interval_mask = (
+                        pair_good
+                        & (fw[:-1] >= low)
+                        & (fw[1:] <= high)
+                        & (fw[1:] >= low)
+                        & (fw[:-1] <= high)
+                    )
+
+                    key = (
+                        f"{int(low * 100)}-"
+                        f"{int(high * 100)}%"
+                    )
+
+                    n_pairs = np.count_nonzero(
+                        interval_mask
+                    )
+
+                    rate_intervals[key] = {
+                        "n_pairs": int(n_pairs),
+
+                        "raw_mean": (
+                            float(np.mean(
+                                raw_rate[interval_mask]
+                            ))
+                            if n_pairs else np.nan
+                        ),
+
+                        "corrected_mean": (
+                            float(np.mean(
+                                corrected_rate[interval_mask]
+                            ))
+                            if n_pairs else np.nan
+                        )
+                    }
+
+                # ==========================================
+                # Create diagnostic figure
+                # ==========================================
+
+                fig, axes = plt.subplots(
+                    3, 2,
+                    figsize=(15, 13),
+                    constrained_layout=True
+                )
+
+                def mark_thresholds(ax):
+
+                    for level, read in threshold_reads.items():
+
+                        if read is not None:
+
+                            ax.axvline(
+                                read,
+                                color=threshold_colors[level],
+                                ls="--",
+                                alpha=0.8,
+                                label=f"{level:.0%}"
+                            )
+
+                # ------------------------------------------
+                # Panel 1: Raw response
+                # ------------------------------------------
+
+                ax = axes[0, 0]
+
+                ax.plot(
+                    reads, raw,
+                    color="gray",
+                    alpha=0.6
+                )
+
+                ax.scatter(
+                    reads[good], raw[good],
+                    s=15,
+                    label="Usable reads"
+                )
+
+                ax.scatter(
+                    reads[rejected], raw[rejected],
+                    color="red",
+                    marker="x",
+                    s=20,
+                    label="Excluded reads"
+                )
+
+                if np.isfinite(sat_dn):
+
+                    ax.axhline(
+                        sat_dn,
+                        color="black",
+                        ls=":",
+                        label="Saturation threshold"
+                    )
+
+                mark_thresholds(ax)
+
+                ax.set_title("Raw detector response")
+                ax.set_xlabel("Read number")
+                ax.set_ylabel("Signal (DN)")
+                ax.legend(fontsize=8)
+
+                # ------------------------------------------
+                # Panel 2: Corrected response
+                # ------------------------------------------
+
+                ax = axes[0, 1]
+
+                ax.plot(
+                    reads, corrected,
+                    color="gray",
+                    alpha=0.6
+                )
+
+                ax.scatter(
+                    reads[good], corrected[good],
+                    s=15,
+                    label="Usable reads"
+                )
+
+                ax.scatter(
+                    reads[rejected], corrected[rejected],
+                    color="red",
+                    marker="x",
+                    s=20,
+                    label="Excluded reads"
+                )
+
+                ax.plot(
+                    reads[good],
+                    reference_model[good],
+                    color="black",
+                    ls="--",
+                    label="30% OLS reference"
+                )
+
+                mark_thresholds(ax)
+
+                ax.set_title("Linearity-corrected response")
+                ax.set_xlabel("Read number")
+                ax.set_ylabel("Signal (DN)")
+                ax.legend(fontsize=8)
+
+                # ------------------------------------------
+                # Panels 3 and 4: Consecutive differences
+                # ------------------------------------------
+
+                for ax, rate, title, mean_key in [
+                    (
+                        axes[1, 0],
+                        raw_rate,
+                        "Raw consecutive read differences",
+                        "raw_mean"
+                    ),
+                    (
+                        axes[1, 1],
+                        corrected_rate,
+                        "Corrected consecutive read differences",
+                        "corrected_mean"
+                    )
+                ]:
+
+                    ax.scatter(
+                        fw_mid[pair_good] * 100,
+                        rate[pair_good],
+                        s=22,
+                        alpha=0.8,
+                        label="Usable read pairs"
+                    )
+
+                    for low, high in intervals:
+
+                        key = (
+                            f"{int(low * 100)}-"
+                            f"{int(high * 100)}%"
+                        )
+
+                        mean_rate = rate_intervals[key][
+                            mean_key
+                        ]
+
+                        if np.isfinite(mean_rate):
+
+                            ax.hlines(
+                                mean_rate,
+                                low * 100,
+                                high * 100,
+                                color="black",
+                                lw=2
+                            )
+
+                    for level, color in threshold_colors.items():
+
+                        ax.axvline(
+                            level * 100,
+                            color=color,
+                            ls="--",
+                            alpha=0.7
+                        )
+
+                    ax.set_title(title)
+                    ax.set_xlabel("Saturation signal fraction (%)")
+                    ax.set_ylabel("Count rate (DN/s)")
+                    ax.legend(fontsize=8)
+
+                # ------------------------------------------
+                # Panel 5: Corrected ramp residuals
+                # ------------------------------------------
+
+                ax = axes[2, 0]
+
+                ax.scatter(
+                    reads[good],
+                    residuals[good],
+                    s=20
+                )
+
+                ax.axhline(
+                    0,
+                    color="black",
+                    ls="--"
+                )
+
+                mark_thresholds(ax)
+
+                ax.set_title(
+                    "Residuals relative to 30% OLS fit"
+                )
+
+                ax.set_xlabel("Read number")
+                ax.set_ylabel("Residual (DN)")
+
+                # ------------------------------------------
+                # Panel 6: Actual GLS slope deviations
+                # ------------------------------------------
+
+                ax = axes[2, 1]
+
+                ax.plot(
+                    [30] + levels30,
+                    np.r_[0.0, dev30],
+                    "o-",
+                    label="30% reference"
+                )
+
+                ax.plot(
+                    [50] + levels50,
+                    np.r_[0.0, dev50],
+                    "s-",
+                    label="50% reference"
+                )
+
+                ax.axhline(
+                    0,
+                    color="black",
+                    ls="--"
+                )
+
+                ax.axhspan(
+                    -1, 1,
+                    color="gray",
+                    alpha=0.15,
+                    label="±1% tolerance"
+                )
+
+                ax.set_title("Production ramp-fit slope deviation")
+                ax.set_xlabel("Requested signal cutoff (%)")
+                ax.set_ylabel("Slope deviation (%)")
+                ax.legend(fontsize=8)
+
+                # ------------------------------------------
+                # Save figure
+                # ------------------------------------------
+
+                fig.suptitle(
+                    f"{population} | Pixel (x={x}, y={y})\n"
+                    f"Usable reads: {good.sum()}/{n_reads} | "
+                    f"Saturation: {sat_dn:.2f} DN",
+                    fontsize=14
+                )
+
+                safe_name = population.replace(" ", "_")
+
+                filename = os.path.join(
+                    output_dir,
+                    f"{safe_name}_x{x}_y{y}.png"
+                )
+
+                fig.savefig(filename, dpi=160)
+
+                if show:
+                    plt.show()
+
+                plt.close(fig)
+
+                results.append({
+                    "population": population,
+                    "x": x,
+                    "y": y,
+                    "n_good_reads": int(good.sum()),
+                    "saturation_dn": sat_dn,
+                    "reference_ols_slope": float(ref_slope),
+                    "deviation_30_50": float(dev30[1]),
+                    "deviation_30_90": float(dev30[-1]),
+                    "deviation_50_90": float(dev50[-1]),
+                    "rate_intervals": rate_intervals
+                })
+
+                print(f"Saved: {filename}")
+
+    return results
