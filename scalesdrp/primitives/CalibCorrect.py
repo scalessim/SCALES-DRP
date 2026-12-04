@@ -102,8 +102,13 @@ class CalibCorrect(BasePrimitive):
                         m_dark,
                         m_dark_uncert,
                         imtype='DARK')
-                    self.action.args.ccddata.header['HISTORY'] = 'Dark subtracted.'
+
+                    self.action.args.ccddata.header['DARKSUB'] = (True, 'Dark subtraction applied')
+                    self.action.args.ccddata.header.add_history('Dark subtraction applied')
                     self.logger.info("+++++++++++ Master dark subtracted +++++++++++")
+            else:
+                self.action.args.ccddata.header['DARKSUB'] = (False, 'Dark subtraction not applied')
+                self.logger.info("+++++++++++ Master dark NOT subtracted +++++++++++")
 
             if self.config.instrument.apply_bias == True:
                 m_bias, m_bias_uncert = scbasic.load_single_master_file(keywords_unique, master_type='BIAS')
@@ -114,8 +119,12 @@ class CalibCorrect(BasePrimitive):
                         m_bias,
                         m_bias_uncert,
                         imtype='BIAS')
-                    self.action.args.ccddata.header['HISTORY'] = 'Bias subtraction applied.'
+                    self.action.args.ccddata.header['BIASSUB'] = (True, 'Bias subtraction applied')
+                    self.action.args.ccddata.header.add_history('Bias subtraction applied')
                     self.logger.info("+++++++++++ Master bias subtracted +++++++++++")
+            else:
+                self.action.args.ccddata.header['BIASSUB'] = (False, 'Bias subtraction not applied')
+                self.logger.info("+++++++++++ Master bias NOT subtracted +++++++++++")
 
             if self.config.instrument.apply_det_flat == True:
                 
@@ -128,8 +137,12 @@ class CalibCorrect(BasePrimitive):
                         norm_flat,
                         norm_flat_uncert,
                         imtype='FLATLAMP')
-                    self.action.args.ccddata.header['HISTORY'] = 'Detector Flat correction applied.'
+                    self.action.args.ccddata.header['DEFLAT'] = (True, 'Detector flat fielding applied')
                     self.logger.info("+++++++++++ detector flat correction completed  +++++++++++")
+                    self.action.args.ccddata.header.add_history('Detector flat fielding applied')
+            else:
+                self.action.args.ccddata.header['DEFLAT'] = (False, 'Detector flat fielding not applied')
+                self.logger.info("+++++++++++ detector flat fielding NOT performed  +++++++++++")
 
             if self.config.instrument.subtract_row_median==True:
                 for ii in range(len(final_ramp)):
