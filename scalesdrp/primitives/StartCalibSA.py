@@ -744,7 +744,6 @@ class StartCalibSA(BasePrimitive):
                 n_failed = int(np.count_nonzero(active & failed))
                 n_no_pairs = int(np.count_nonzero(active & no_pairs))
                 n_with_pairs = int(np.count_nonzero(active & failed & ~no_pairs))
-                n_corrected = int(np.count_nonzero(active & failed & corrected_mask))
                 recovery_cards = {
                     "RQNACT": (n_active, "Active pixels, excluding reference border"),
                     "RQNFIT": (n_active - n_failed, "Successful original ramp fits"),
@@ -755,8 +754,6 @@ class StartCalibSA(BasePrimitive):
                     "RQFPAIR": (n_with_pairs, "Failed fits despite valid input pairs"),
                     "RQJEMPTY": (int(np.count_nonzero(active & emptied)), "Pixels with all pairs rejected by jumps"),
                     "RQJFAIL": (int(np.count_nonzero(active & jump_failed)), "Pixels with jump detection exceptions"),
-                    "RQNCORR": (n_corrected, "Failed slope pixels interpolated"),
-                    "RQNCLEFT": (n_failed - n_corrected, "Failed slopes not locally interpolated"),
                 }
                 qc.set_cards(self.action.args.ccddata.header, recovery_cards)
             except Exception as e:

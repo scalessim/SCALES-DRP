@@ -453,7 +453,7 @@ class StartCalib(BasePrimitive):
             self.action.args.ccddata.header['RNFILE'] = (os.path.basename(readnoise),'Readnoise map used')
             self.action.args.ccddata.chisq = chisq
             self.action.args.ccddata.header.add_history('Ramp fitting completed.')
-            
+
         if self.config.instrument.apply_bpm == True:
             final_ramp1 = rmat1*np.matrix(final_slope.flatten().reshape([np.prod(final_slope.shape),1]))
             final_ramp = np.array(final_ramp1).reshape(final_slope.shape)
@@ -558,7 +558,6 @@ class StartCalib(BasePrimitive):
                 n_failed = int(np.count_nonzero(active & failed))
                 n_no_pairs = int(np.count_nonzero(active & no_pairs))
                 n_with_pairs = int(np.count_nonzero(active & failed & ~no_pairs))
-                n_corrected = int(np.count_nonzero(active & failed & corrected_mask))
                 recovery_cards = {
                     "RQNACT": (n_active, "Active pixels, excluding reference border"),
                     "RQNFIT": (n_active - n_failed, "Successful original ramp fits"),
@@ -569,8 +568,6 @@ class StartCalib(BasePrimitive):
                     "RQFPAIR": (n_with_pairs, "Failed fits despite valid input pairs"),
                     "RQJEMPTY": (int(np.count_nonzero(active & emptied)), "Pixels with all pairs rejected by jumps"),
                     "RQJFAIL": (int(np.count_nonzero(active & jump_failed)), "Pixels with jump detection exceptions"),
-                    "RQNCORR": (n_corrected, "Failed slope pixels interpolated"),
-                    "RQNCLEFT": (n_failed - n_corrected, "Failed slopes not locally interpolated"),
                 }
                 qc.set_cards(self.action.args.ccddata.header, recovery_cards)
             except Exception as e:
