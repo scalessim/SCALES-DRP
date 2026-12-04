@@ -116,41 +116,51 @@ class AcnOnef(BasePrimitive):
                 per_amp=self.config.instrument.per_amp)
 
             hdr = self.action.args.ccddata.header
-            hdr['HISTORY'] = 'Refpix and 1/f correction applied'
-            hdr['HISTORY'] = (
-                f'nchans={self.config.instrument.nchans}, '
-                f'altcol={self.config.instrument.altcol}, '
-                f'channelwise={self.config.instrument.channelwise}')
-            hdr['HISTORY'] = (
-                f'amp_mean_func={self.config.instrument.amp_mean_func}')
-            hdr['HISTORY'] = (
-                f'do_acn={self.config.instrument.do_acn}, '
-                f'acn_avg_type={self.config.instrument.acn_avg_type}, '
-                f'acn_mean_func={self.config.instrument.acn_mean_func}')
-            hdr['HISTORY'] = (
-                f'acn_smooth={self.config.instrument.acn_smooth}, '
-                f'acn_savgol={self.config.instrument.acn_savgol}, '
-                f'acn_winsize={self.config.instrument.acn_winsize}, '
-                f'acn_order={self.config.instrument.acn_order}')
-            hdr['HISTORY'] = (
-                f'resid_colsub={self.config.instrument.resid_colsub}, '
-                f'fixcol={self.config.instrument.fixcol}')
-            hdr['HISTORY'] = (
-                f'ref_avg_type={self.config.instrument.ref_avg_type}, '
-                f'ref_mean_func={self.config.instrument.ref_mean_func}')
-            hdr['HISTORY'] = (
-                f'ref_smooth={self.config.instrument.ref_smooth}, '
-                f'ref_savgol={self.config.instrument.ref_savgol}, '
-                f'ref_winsize={self.config.instrument.ref_winsize}, '
-                f'ref_order={self.config.instrument.ref_order}')
-            hdr['HISTORY'] = (
-                f'pickup={self.config.instrument.pickup}, '
-                f'sigma_thresh={self.config.instrument.sigma_thresh}, '
-                f'dilate_iter={self.config.instrument.dilate_iter}')
-            hdr['HISTORY'] = (
-                f'highpass_size={self.config.instrument.highpass_size}, '
-                f'per_amp={self.config.instrument.per_amp}')
+            cfg = self.config.instrument
+            # Reference pixel and 1/f correction status
+            hdr['REFCORR'] = (True, 'Reference pixel correction applied')
+            hdr['ONEFCORR'] = (True, '1/f noise correction applied')
 
+            # Amplifier/channel correction parameters
+            hdr['NCHANS'] = (cfg.nchans, 'Number of detector readout channels')
+            hdr['ALTCOL'] = (cfg.altcol, 'Alternate column correction enabled')
+            hdr['CHANWISE'] = (cfg.channelwise, 'Channel-wise correction enabled')
+            hdr['AMPMFUNC'] = (cfg.amp_mean_func, 'Amplifier averaging function')
+
+            # Alternating column noise (ACN) correction parameters
+            hdr['ACNCORR'] = (cfg.do_acn, 'ACN correction enabled')
+            hdr['ACNAVGT'] = (cfg.acn_avg_type, 'ACN averaging type')
+            hdr['ACNMFUNC'] = (cfg.acn_mean_func, 'ACN averaging function')
+
+            # ACN smoothing parameters
+            hdr['ACNSMTH'] = (cfg.acn_smooth, 'ACN smoothing enabled')
+            hdr['ACNSAVG'] = (cfg.acn_savgol, 'ACN Savitzky-Golay smoothing enabled')
+            hdr['ACNWIN'] = (cfg.acn_winsize, 'ACN smoothing window size')
+            hdr['ACNORDER'] = (cfg.acn_order, 'ACN smoothing polynomial order')
+
+            # Residual column correction parameters
+            hdr['RESCOLSB'] = (cfg.resid_colsub, 'Residual column subtraction enabled')
+            hdr['FIXCOL'] = (cfg.fixcol, 'Column correction enabled')
+
+            # Reference pixel averaging parameters
+            hdr['REFAVGT'] = (cfg.ref_avg_type, 'Reference pixel averaging type')
+            hdr['REFMFUNC'] = (cfg.ref_mean_func, 'Reference pixel averaging function')
+
+            # Reference pixel smoothing parameters
+            hdr['REFSMTH'] = (cfg.ref_smooth, 'Reference pixel smoothing enabled')
+            hdr['REFSAVG'] = (cfg.ref_savgol, 'Reference Savitzky-Golay smoothing enabled')
+            hdr['REFWIN'] = (cfg.ref_winsize, 'Reference smoothing window size')
+            hdr['REFORDER'] = (cfg.ref_order, 'Reference smoothing polynomial order')
+
+            # Pickup noise correction parameters
+            hdr['PICKUP'] = (cfg.pickup, 'Pickup noise correction enabled')
+            hdr['SIGTHR'] = (cfg.sigma_thresh, 'Sigma threshold for masking')
+            hdr['DILITER'] = (cfg.dilate_iter, 'Number of mask dilation iterations')
+            hdr['HPASSIZE'] = (cfg.highpass_size, 'High-pass filter window size')
+            hdr['PERAMP'] = (cfg.per_amp, 'Per-amplifier processing enabled')
+            hdr.add_history('Reference pixel and 1/f noise corrections applied.')
+            hdr.add_history('Detector correction parameters recorded in dedicated FITS keywords.')
+            
             self.logger.info("refpix and 1/f correction completed")
             print('NaNs in the reference pixel corrected data=',np.isnan(sci_im_full_original).sum())
             self.action.args.ccddata.header = hdr
