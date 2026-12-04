@@ -248,7 +248,30 @@ class RampFit(BasePrimitive):
                         show=False)
                     plt.close(fig)
 
-                    self.action.args.ccddata.header['HISTORY'] = (f'Saturation map applied using {os.path.basename(sat_map_file)}')
+                    #fullwell_fraction = qc.calculate_fullwell_fraction(
+                    #    raw_cube=raw_before_linearity,
+                    #    sat_map=sat_map,
+                    #    pedestal=pedestal)
+
+                    #linearity_qc = qc.update_linearity_improvement_header(
+                    #    header=self.action.args.ccddata.header,
+                    #    raw_cube=raw_before_linearity,
+                    #    corrected_cube=corrected_cube,
+                    #    fullwell_fraction=fullwell_fraction,
+                    #    good_read_mask=good_read_mask,
+                    #    bpm=master_bpm,
+                    #    linearity_file=lin_coeff,
+                    #    reference_range=(0.10, 0.30),
+                    #    assessment_range=(0.60, 0.90),
+                    #    min_pairs=3,
+                    #    tolerance=0.01,
+                    #    min_assessed_pixels=100,
+                    #    border=4,
+                    #    block_rows=32,
+                    #    print_summary=False)
+                    self.action.args.ccddata.header['SATCORR'] = (True,'Saturation mask correction applied')
+                    self.action.args.ccddata.header['SATFILE'] = (os.path.basename(sat_map_file),'Saturation map used')
+                    self.action.args.ccddata.header.add_history('Saturation mask applied.')
                     self.logger.info("+++++++++++ ramp fitting started +++++++++++")
                     final_slope,final_reset,uncert,chisq = scbasic.ramp_fit(
                         sci_im_full_original,
@@ -260,8 +283,9 @@ class RampFit(BasePrimitive):
                 elif self.config.instrument.apply_sat_mask == False:
 
                     self.action.args.ccddata.dq = None
-                    self.action.args.ccddata.header['HISTORY'] = (f'Saturation map NOT applied')    
-                
+                    self.action.args.ccddata.header['SATCORR'] = (False,'Saturation mask correction applied')
+                    self.action.args.ccddata.header['SATFILE'] = ('NONE','Saturation map used')
+                    
                     self.logger.info("+++++++++++ ramp fitting started +++++++++++")
                     final_slope,final_reset,uncert,chisq = scbasic.ramp_fit(
                         sci_im_full_original,
@@ -270,10 +294,10 @@ class RampFit(BasePrimitive):
                         group_dq = None,
                         gain = gain)      # slope, uncert in DN/s; reset in DN
 
-                self.action.args.ccddata.header['HISTORY'] =(f'Readnoise map applied using {os.path.basename(readnoise)}')
+                self.action.args.ccddata.header['RNFILE'] = (os.path.basename(readnoise),'Readnoise map used')
                 info = scbasic.RAMP_FIT_LAST_INFO
                 self.logger.info(f"Ramp fit: OLS fallback for {100 * info.get('ols_frac', np.nan):.3f}% of pixels")
-
+                self.action.args.ccddata.header.add_history('Ramp fitting completed.')
                 #print('NaNs in the slope data=',np.isnan(final_slope).sum())
                 self.action.args.ccddata.chisq = chisq
 
@@ -284,7 +308,9 @@ class RampFit(BasePrimitive):
 
                 final_ramp1_uncert = rmat1*np.matrix(uncert.flatten().reshape([np.prod(uncert.shape),1]))
                 final_uncert = np.array(final_ramp1_uncert).reshape(uncert.shape)
-                self.action.args.ccddata.header['HISTORY'] =(f'bad pixel map applied using {os.path.basename(bpm)}')
+                self.action.args.ccddata.header['BPMCORR'] = (True,'Bad pixel map applied')
+                self.action.args.ccddata.header['BPMFILE'] = (os.path.basename(bpm),'Bad pixel map used')
+                self.action.args.ccddata.header.add_history('Bad pixel correction applied.')
                 self.logger.info("+++++++++++ Bad pixel correction completed +++++++++++")
                 plot_path = scbasic.plot_bad_pixel_correction_comparison(
                     slope_before=final_slope,
@@ -298,8 +324,8 @@ class RampFit(BasePrimitive):
                 self.logger.info("+++++++++++ Bad pixel correction is turned off +++++++++++")
                 final_ramp = final_slope
                 final_uncert = uncert
-                self.action.args.ccddata.header['HISTORY'] =(f'bad pixel map is NOT applied')
-            
+                self.action.args.ccddata.header['BPMCORR'] = (False,'Bad pixel map applied')
+                self.action.args.ccddata.header['BPMFILE'] = ('NONE','Bad pixel map used')
             
             #print('NaNs in the bpm corrected slope data=',np.isnan(final_ramp).sum())
 
@@ -353,7 +379,6 @@ class RampFit(BasePrimitive):
                     n_failed = int(np.count_nonzero(active & failed))
                     n_no_pairs = int(np.count_nonzero(active & no_pairs))
                     n_with_pairs = int(np.count_nonzero(active & failed & ~no_pairs))
-                    n_corrected = int(np.count_nonzero(active & failed & corrected_mask))
                     recovery_cards = {
                         "RQNACT": (n_active, "Active pixels, excluding reference border"),
                         "RQNFIT": (n_active - n_failed, "Successful original ramp fits"),
@@ -364,8 +389,6 @@ class RampFit(BasePrimitive):
                         "RQFPAIR": (n_with_pairs, "Failed fits despite valid input pairs"),
                         "RQJEMPTY": (int(np.count_nonzero(active & emptied)), "Pixels with all pairs rejected by jumps"),
                         "RQJFAIL": (int(np.count_nonzero(active & jump_failed)), "Pixels with jump detection exceptions"),
-                        "RQNCORR": (n_corrected, "Failed slope pixels interpolated"),
-                        "RQNCLEFT": (n_failed - n_corrected, "Failed slopes not locally interpolated"),
                     }
                     qc.set_cards(self.action.args.ccddata.header, recovery_cards)
                 except Exception as e:

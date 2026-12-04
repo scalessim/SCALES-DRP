@@ -259,42 +259,52 @@ class StartCalib(BasePrimitive):
             highpass_size=self.config.instrument.highpass_size,
             per_amp=self.config.instrument.per_amp)
 
+        cfg = self.config.instrument
         hdr = self.action.args.ccddata.header
-        hdr['HISTORY'] = 'Refpix and 1/f correction applied'
-        hdr['HISTORY'] = (
-            f'nchans={self.config.instrument.nchans}, '
-            f'altcol={self.config.instrument.altcol}, '
-            f'channelwise={self.config.instrument.channelwise}')
-        hdr['HISTORY'] = (
-            f'amp_mean_func={self.config.instrument.amp_mean_func}')
-        hdr['HISTORY'] = (
-            f'do_acn={self.config.instrument.do_acn}, '
-            f'acn_avg_type={self.config.instrument.acn_avg_type}, '
-            f'acn_mean_func={self.config.instrument.acn_mean_func}')
-        hdr['HISTORY'] = (
-            f'acn_smooth={self.config.instrument.acn_smooth}, '
-            f'acn_savgol={self.config.instrument.acn_savgol}, '
-            f'acn_winsize={self.config.instrument.acn_winsize}, '
-            f'acn_order={self.config.instrument.acn_order}')
-        hdr['HISTORY'] = (
-            f'resid_colsub={self.config.instrument.resid_colsub}, '
-            f'fixcol={self.config.instrument.fixcol}')
-        hdr['HISTORY'] = (
-            f'ref_avg_type={self.config.instrument.ref_avg_type}, '
-            f'ref_mean_func={self.config.instrument.ref_mean_func}')
-        hdr['HISTORY'] = (
-            f'ref_smooth={self.config.instrument.ref_smooth}, '
-            f'ref_savgol={self.config.instrument.ref_savgol}, '
-            f'ref_winsize={self.config.instrument.ref_winsize}, '
-            f'ref_order={self.config.instrument.ref_order}')
-        hdr['HISTORY'] = (
-            f'pickup={self.config.instrument.pickup}, '
-            f'sigma_thresh={self.config.instrument.sigma_thresh}, '
-            f'dilate_iter={self.config.instrument.dilate_iter}')
-        hdr['HISTORY'] = (
-            f'highpass_size={self.config.instrument.highpass_size}, '
-            f'per_amp={self.config.instrument.per_amp}')
+        # Reference pixel and 1/f correction status
+        hdr['REFCORR'] = (True, 'Reference pixel correction applied')
+        hdr['ONEFCORR'] = (True, '1/f noise correction applied')
 
+        # Amplifier/channel correction parameters
+        hdr['NCHANS'] = (cfg.nchans, 'Number of detector readout channels')
+        hdr['ALTCOL'] = (cfg.altcol, 'Alternate column correction enabled')
+        hdr['CHANWISE'] = (cfg.channelwise, 'Channel-wise correction enabled')
+        hdr['AMPMFUNC'] = (cfg.amp_mean_func, 'Amplifier averaging function')
+
+        # Alternating column noise (ACN) correction parameters
+        hdr['ACNCORR'] = (cfg.do_acn, 'ACN correction enabled')
+        hdr['ACNAVGT'] = (cfg.acn_avg_type, 'ACN averaging type')
+        hdr['ACNMFUNC'] = (cfg.acn_mean_func, 'ACN averaging function')
+
+        # ACN smoothing parameters
+        hdr['ACNSMTH'] = (cfg.acn_smooth, 'ACN smoothing enabled')
+        hdr['ACNSAVG'] = (cfg.acn_savgol, 'ACN Savitzky-Golay smoothing enabled')
+        hdr['ACNWIN'] = (cfg.acn_winsize, 'ACN smoothing window size')
+        hdr['ACNORDER'] = (cfg.acn_order, 'ACN smoothing polynomial order')
+
+        # Residual column correction parameters
+        hdr['RESCOLSB'] = (cfg.resid_colsub, 'Residual column subtraction enabled')
+        hdr['FIXCOL'] = (cfg.fixcol, 'Column correction enabled')
+
+        # Reference pixel averaging parameters
+        hdr['REFAVGT'] = (cfg.ref_avg_type, 'Reference pixel averaging type')
+        hdr['REFMFUNC'] = (cfg.ref_mean_func, 'Reference pixel averaging function')
+
+        # Reference pixel smoothing parameters
+        hdr['REFSMTH'] = (cfg.ref_smooth, 'Reference pixel smoothing enabled')
+        hdr['REFSAVG'] = (cfg.ref_savgol, 'Reference Savitzky-Golay smoothing enabled')
+        hdr['REFWIN'] = (cfg.ref_winsize, 'Reference smoothing window size')
+        hdr['REFORDER'] = (cfg.ref_order, 'Reference smoothing polynomial order')
+
+        # Pickup noise correction parameters
+        hdr['PICKUP'] = (cfg.pickup, 'Pickup noise correction enabled')
+        hdr['SIGTHR'] = (cfg.sigma_thresh, 'Sigma threshold for masking')
+        hdr['DILITER'] = (cfg.dilate_iter, 'Number of mask dilation iterations')
+        hdr['HPASSIZE'] = (cfg.highpass_size, 'High-pass filter window size')
+        hdr['PERAMP'] = (cfg.per_amp, 'Per-amplifier processing enabled')
+        hdr.add_history('Reference pixel and 1/f noise corrections applied.')
+        hdr.add_history('Detector correction parameters recorded in dedicated FITS keywords.')
+        
         self.logger.info("refpix and 1/f correction completed")
 
         plot_path = scbasic.plot_read_correction_comparison(
@@ -314,8 +324,8 @@ class StartCalib(BasePrimitive):
 
         if sci_im_full_original.ndim ==2:
             self.action.args.ccddata.data = sci_im_full_original
-            self.action.args.ccddata.header['HISTORY'] = 'Non-linearity correction is NOT applied'
-
+            self.action.args.ccddata.header['LINCORR'] = (False, 'Linearity correction applied')
+            self.action.args.ccddata.header['LINFILE'] = ('NONE', 'Linearity coefficient file used')
         elif sci_im_full_original.ndim ==3:
             if self.config.instrument.do_linearity == True:
                 self.logger.info("+++++++++++ linearity correction started +++++++++++")
@@ -333,12 +343,16 @@ class StartCalib(BasePrimitive):
                         return_aux=True))
 
                 self.action.args.ccddata.data = corrected_cube
-                self.action.args.ccddata.header['HISTORY'] = (f'Linearity correction applied using {os.path.basename(lin_coeff)}')
+                #self.action.args.ccddata.header['HISTORY'] = (f'Linearity correction applied using {os.path.basename(lin_coeff)}')
                 self.logger.info("+++++++++++ linearity correction finished +++++++++++")
-
+                self.action.args.ccddata.header['LINCORR'] = (True,'Linearity correction applied')
+                self.action.args.ccddata.header['LINFILE'] = (os.path.basename(lin_coeff),'Linearity coefficient file used')
+                self.action.args.ccddata.header.add_history('Detector nonlinearity correction applied.')
             else:
                 self.logger.info("+++++++++++ linearity correction is turned off +++++++++++")
                 self.action.args.ccddata.data = sci_im_full_original
+                self.action.args.ccddata.header['LINCORR'] = (False, 'Linearity correction applied')
+                self.action.args.ccddata.header['LINFILE'] = ('NONE', 'Linearity coefficient file used')
 
         ############# RAMP FITTING ###################################################
         quality_map = None
@@ -373,6 +387,27 @@ class StartCalib(BasePrimitive):
                     sat_map,
                     bpm=master_bpm,
                     neighbor_radius=1)
+                fullwell_fraction = qc.calculate_fullwell_fraction(
+                    raw_cube=raw_before_linearity,
+                    sat_map=sat_map,
+                    pedestal=pedestal)
+
+                linearity_qc = qc.update_linearity_improvement_header(
+                    header=self.action.args.ccddata.header,
+                    raw_cube=raw_before_linearity,
+                    corrected_cube=corrected_cube,
+                    fullwell_fraction=fullwell_fraction,
+                    good_read_mask=good_read_mask,
+                    bpm=master_bpm,
+                    linearity_file=lin_coeff,
+                    reference_range=(0.10, 0.30),
+                    assessment_range=(0.60, 0.90),
+                    min_pairs=3,
+                    tolerance=0.01,
+                    min_assessed_pixels=100,
+                    border=4,
+                    block_rows=32,
+                    print_summary=False)
 
                 fig, axes = scbasic.plot_linearity_saturation_diagnostics(
                     raw_cube=raw_before_linearity,
@@ -388,7 +423,9 @@ class StartCalib(BasePrimitive):
                 plt.close(fig)
 
                 self.action.args.ccddata.dq = quality_map.astype(np.uint32)
-                self.action.args.ccddata.header['HISTORY'] = (f'Saturation map applied using {os.path.basename(sat_map_file)}')
+                self.action.args.ccddata.header['SATCORR'] = (True,'Saturation mask correction applied')
+                self.action.args.ccddata.header['SATFILE'] = (os.path.basename(sat_map_file),'Saturation map used')
+                self.action.args.ccddata.header.add_history('Saturation mask applied.')
                 self.logger.info("+++++++++++ ramp fitting started +++++++++++")
 
                 final_slope,final_reset,uncert,chisq = scbasic.ramp_fit(
@@ -401,7 +438,9 @@ class StartCalib(BasePrimitive):
             elif self.config.instrument.apply_sat_mask == False:
                 self.logger.info("+++++++++++ Saturation correction is turned off +++++++++++")
                 self.action.args.ccddata.dq = None
-                self.action.args.ccddata.header['HISTORY'] = (f'Saturation map NOT applied')
+                #self.action.args.ccddata.header['HISTORY'] = (f'Saturation map NOT applied')
+                self.action.args.ccddata.header['SATCORR'] = (False,'Saturation mask correction applied')
+                self.action.args.ccddata.header['SATFILE'] = ('NONE','Saturation map used')
 
                 self.logger.info("+++++++++++ ramp fitting started +++++++++++")
                 final_slope,final_reset,uncert,chisq = scbasic.ramp_fit(
@@ -411,8 +450,9 @@ class StartCalib(BasePrimitive):
                     group_dq = None,
                     gain = gain)
 
-            self.action.args.ccddata.header['HISTORY'] =(f'Readnoise map applied using {os.path.basename(readnoise)}')
+            self.action.args.ccddata.header['RNFILE'] = (os.path.basename(readnoise),'Readnoise map used')
             self.action.args.ccddata.chisq = chisq
+            self.action.args.ccddata.header.add_history('Ramp fitting completed.')
 
         if self.config.instrument.apply_bpm == True:
             final_ramp1 = rmat1*np.matrix(final_slope.flatten().reshape([np.prod(final_slope.shape),1]))
@@ -420,7 +460,10 @@ class StartCalib(BasePrimitive):
 
             final_ramp1_uncert = rmat1*np.matrix(uncert.flatten().reshape([np.prod(uncert.shape),1]))
             final_uncert = np.array(final_ramp1_uncert).reshape(uncert.shape)
-            self.action.args.ccddata.header['HISTORY'] =(f'bad pixel map applied using {os.path.basename(bpm)}')
+            self.action.args.ccddata.header['BPMCORR'] = (True,'Bad pixel map applied')
+            self.action.args.ccddata.header['BPMFILE'] = (os.path.basename(bpm),'Bad pixel map used')
+            self.action.args.ccddata.header.add_history('Bad pixel correction applied.')
+            #self.action.args.ccddata.header['HISTORY'] =(f'bad pixel map applied using {os.path.basename(bpm)}')
             self.logger.info("+++++++++++ Bad pixel correction completed +++++++++++")
 
             plot_path = scbasic.plot_bad_pixel_correction_comparison(
@@ -435,8 +478,9 @@ class StartCalib(BasePrimitive):
             self.logger.info("+++++++++++ Bad pixel correction is turned off +++++++++++")
             final_ramp = final_slope
             final_uncert = uncert
-            self.action.args.ccddata.header['HISTORY'] =(f'bad pixel map is NOT applied')
-
+            #self.action.args.ccddata.header['HISTORY'] =(f'bad pixel map is NOT applied')
+            self.action.args.ccddata.header['BPMCORR'] = (False,'Bad pixel map applied')
+            self.action.args.ccddata.header['BPMFILE'] = ('NONE','Bad pixel map used')
 
         #print('NaNs in the bpm corrected slope data=',np.isnan(final_ramp).sum())
 
@@ -514,7 +558,6 @@ class StartCalib(BasePrimitive):
                 n_failed = int(np.count_nonzero(active & failed))
                 n_no_pairs = int(np.count_nonzero(active & no_pairs))
                 n_with_pairs = int(np.count_nonzero(active & failed & ~no_pairs))
-                n_corrected = int(np.count_nonzero(active & failed & corrected_mask))
                 recovery_cards = {
                     "RQNACT": (n_active, "Active pixels, excluding reference border"),
                     "RQNFIT": (n_active - n_failed, "Successful original ramp fits"),
@@ -525,8 +568,6 @@ class StartCalib(BasePrimitive):
                     "RQFPAIR": (n_with_pairs, "Failed fits despite valid input pairs"),
                     "RQJEMPTY": (int(np.count_nonzero(active & emptied)), "Pixels with all pairs rejected by jumps"),
                     "RQJFAIL": (int(np.count_nonzero(active & jump_failed)), "Pixels with jump detection exceptions"),
-                    "RQNCORR": (n_corrected, "Failed slope pixels interpolated"),
-                    "RQNCLEFT": (n_failed - n_corrected, "Failed slopes not locally interpolated"),
                 }
                 qc.set_cards(self.action.args.ccddata.header, recovery_cards)
             except Exception as e:
