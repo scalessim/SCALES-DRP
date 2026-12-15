@@ -130,7 +130,6 @@ class RampFit(BasePrimitive):
                 if det_config =='5.0 MHz':  #fast1.0
                     readnoise = self.context.sig_map_ifs_fast1
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                    #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_ifs_fast1)
                     #bpm = self.context.bpm_ifs_fast1
                     #master_bpm = fits.getdata(calib_path+bpm)
                     gain = self.context.gain_ifs_fast1
@@ -161,13 +160,13 @@ class RampFit(BasePrimitive):
                         sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
                 else: #default
-                    readnoise = self.context.sig_map_ifs_fast0p6
+                    readnoise = self.context.sig_map_ifs_fast1
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
                     #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_ifs_fast0p6)
                     #bpm = self.context.bpm_ifs_fast0p6
                     #master_bpm = fits.getdata(calib_path+bpm)
-                    gain = self.context.gain_ifs_fast0p6
-                    sat_map_file = self.context.sat_map_ifs_fast0p6
+                    gain = self.context.gain_ifs_fast1
+                    sat_map_file = self.context.sat_map_ifs_fast1
                     with fits.open(calib_path+sat_map_file) as hdul:
                         sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
