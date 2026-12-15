@@ -705,6 +705,8 @@ class CalibPostProcessSA(BasePrimitive):
                             subtract_global=self.config.instrument.rn_sub_global,
                             subtract_amp=self.config.instrument.rn_sub_amp,
                             subtract_row=self.config.instrument.rn_sub_row,
+                            subtract_col=True,
+                            subtract_channel_row=True,
                             exclude_ref_pixels=False,
                             initial_readnoise=None,
                             dark_current=None,
