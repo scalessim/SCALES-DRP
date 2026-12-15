@@ -137,14 +137,14 @@ class StartCalibSA(BasePrimitive):
                     sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
             else: #default if MCLCOCK is not one of those specified above
-                lin_coeff = calib_path+self.context.lin_coeff_img_fast0p6
-                readnoise = self.context.sig_map_img_fast0p6
+                lin_coeff = calib_path+self.context.lin_coeff_img_fast1
+                readnoise = self.context.sig_map_img_fast1
                 SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                gain = self.context.gain_img_fast0p6
+                gain = self.context.gain_img_fast1
                 #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_img_fast0p6)
                 #bpm = self.context.bpm_img_fast0p6
                 #master_bpm = fits.getdata(calib_path+bpm)
-                sat_map_file = self.context.sat_map_img_fast0p6
+                sat_map_file = self.context.sat_map_img_fast1
                 with fits.open(calib_path+sat_map_file) as hdul:
                     sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
@@ -190,14 +190,14 @@ class StartCalibSA(BasePrimitive):
                     sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
             else: #default
-                lin_coeff = calib_path+self.context.lin_coeff_ifs_fast0p6
-                readnoise = self.context.sig_map_ifs_fast0p6
+                lin_coeff = calib_path+self.context.lin_coeff_ifs_fast1
+                readnoise = self.context.sig_map_ifs_fast1
                 SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                gain = self.context.gain_ifs_fast0p6
+                gain = self.context.gain_ifs_fast1
                 #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_ifs_fast0p6)
                 #bpm = self.context.bpm_ifs_fast0p6
                 #master_bpm = fits.getdata(calib_path+bpm)
-                sat_map_file = self.context.sat_map_ifs_fast0p6
+                sat_map_file = self.context.sat_map_ifs_fast1
                 with fits.open(calib_path+sat_map_file) as hdul:
                     sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
