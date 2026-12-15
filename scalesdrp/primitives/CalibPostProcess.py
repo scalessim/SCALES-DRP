@@ -291,7 +291,7 @@ class CalibPostProcess(BasePrimitive):
                 self.logger.info(f"Master calibration diagnostic saved to {plot_path}")                    
 
             if imtype == "FLATLAMP":
-                hdrm["MSTRBIAS"] = (True, "Master detector flat created")
+                hdrm["MSTRFLAT"] = (True, "Master detector flat created")
                 hdrm["NCOMBINE"] = (n_slopes, "Number of L1 dark slope images combined")
                 hdrm["COMBMETH"] = (combine_method, "Master combination method")
                 hdrm["UNCPROP"] = (True, "Uncertainty propagated during combination")
@@ -335,7 +335,7 @@ class CalibPostProcess(BasePrimitive):
                 wl_val = float(monowave)
                 wl_str = f"{wl_val:.3f}".rstrip("0").rstrip(".")
                 suffix = f"_{wl_str}_mcalunit"
-                hhdrm["MSTRCAL"] = (True, "Master monochromator calibration created")
+                hdrm["MSTRCAL"] = (True, "Master monochromator calibration created")
                 hdrm["NCOMBINE"] = (n_slopes, "Number of L1 dark slope images combined")
                 hdrm["COMBMETH"] = (combine_method, "Master combination method")
                 hdrm["UNCPROP"] = (True, "Uncertainty propagated during combination")
