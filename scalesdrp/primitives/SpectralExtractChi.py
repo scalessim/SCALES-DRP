@@ -211,10 +211,15 @@ class SpectralExtractChi(BasePrimitive):
 
                 Amp_chi_square = A_optimal_nnls.reshape(FLUX_SHAPE_3D)
 
-                Amp_chi_square_err = scbasic.calculate_error_flux_cube(
+                cov_result = scbasic.calculate_lsq_covariance_per_lenslet(
                     R_matrix=R_for_extract,
                     variance_vector=var_total_vector,
-                    flux_shape_3d=FLUX_SHAPE_3D)
+                    flux_shape_3d=FLUX_SHAPE_3D,
+                    data_vector=data_vector_d,
+                    rcond=1e-10,
+                    logger=self.logger)
+
+                Amp_chi_square_err = cov_result["uncertainty"]
 
                 # L2 cube QC cards (CQ*, QCFLAG; section C of QC_indicators_proposal.md).
                 # The forward model uses the cube before the lenslet flat.
@@ -275,7 +280,7 @@ class SpectralExtractChi(BasePrimitive):
                 self.action.args.ccddata.header['WCSUPDAT'] = (True, 'WCS keywords updated')
                 self.action.args.ccddata.header['WCSTYPE'] = ('LINEAR', 'WCS transformation type')
                 self.action.args.ccddata.header.add_history('Chi-square based extraction completed.')
-                 if rmat_chi is not None:
+                if rmat_chi is not None:
                     self.action.args.ccddata.header['EXTFILE'] = (os.path.basename(rmat_chi),'Spectral extraction calibration file')
 
                 chi_rslt = CCDData(
