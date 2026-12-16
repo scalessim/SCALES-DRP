@@ -2,7 +2,7 @@
 Automatic per-pixel saturation-threshold estimation
 
 The detector is processed in row blocks. Input ramps should have shape
-(n_ramps, n_reads, nrows, nx). Currently the input is ACN and 1/f, and linearity corrected.
+(n_ramps, n_reads, nrows, nx). Currently the input is ACN and 1/f corrected.
 The main output maps have shape (nrows, nx), 2D saturation map
 """
 import argparse

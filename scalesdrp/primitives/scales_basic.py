@@ -1368,6 +1368,239 @@ def calculate_error_flux_cube(
     end_time = time.time()
     print(f"Error cube calculation finished in {end_time - start_time:.2f} seconds.")
     return error_cube
+
+def calculate_lsq_covariance_per_lenslet(
+    R_matrix,
+    variance_vector,
+    flux_shape_3d,
+    data_vector=None,
+    bad_pixel_mask=None,
+    rcond=1e-10,
+    logger=None,
+):
+    """
+    Calculate covariance-based uncertainties for independent
+    per-lenslet weighted least-squares extraction.
+
+    Assumptions
+    -----------
+    - Independent detector pixel noise.
+    - Fixed detector variances.
+    - Unbounded linear least squares.
+    - Full-rank response matrix within each lenslet.
+
+    Returns
+    -------
+    result : dict
+        uncertainty:
+            Covariance-based uncertainty cube.
+
+        diagonal_uncertainty:
+            Uncertainty cube using the original diagonal
+            Hessian approximation.
+
+        variance_ratio:
+            Covariance-based variance divided by the
+            diagonal-approximation variance.
+
+        rank:
+            Numerical rank of each lenslet response matrix.
+
+        condition:
+            Condition number of each weighted response matrix.
+
+        failed:
+            Lenslets without a reliable full-rank solution.
+
+        n_pixels:
+            Number of usable detector pixels per lenslet.
+    """
+
+    import time
+    import logging
+    import numpy as np
+
+    logger = logger or logging.getLogger(__name__)
+    start_time = time.time()
+
+    nlam, ny, nx = flux_shape_3d
+    n_pixels, n_flux = R_matrix.shape
+
+    if n_flux != nlam * ny * nx:
+        raise ValueError(
+            "Response matrix and flux cube shape mismatch."
+        )
+
+    variance = np.asarray(
+        variance_vector, dtype=np.float64
+    ).ravel()
+
+    if variance.size != n_pixels:
+        raise ValueError("Variance vector size mismatch.")
+
+    good = np.isfinite(variance) & (variance > 0)
+
+    if data_vector is not None:
+        data = np.asarray(data_vector).ravel()
+
+        if data.size != n_pixels:
+            raise ValueError("Data vector size mismatch.")
+
+        good &= np.isfinite(data)
+
+    if bad_pixel_mask is not None:
+        bpm = np.asarray(
+            bad_pixel_mask, dtype=bool
+        ).ravel()
+
+        if bpm.size != n_pixels:
+            raise ValueError("Bad pixel mask size mismatch.")
+
+        good &= ~bpm
+
+    weights = np.zeros(n_pixels, dtype=np.float64)
+    weights[good] = 1.0 / np.sqrt(variance[good])
+
+    R_csc = R_matrix.tocsc()
+
+    uncertainty = np.full(
+        flux_shape_3d, np.inf, dtype=np.float64
+    )
+
+    diagonal_uncertainty = np.full(
+        flux_shape_3d, np.inf, dtype=np.float64
+    )
+
+    variance_ratio = np.full(
+        flux_shape_3d, np.nan, dtype=np.float64
+    )
+
+    rank_map = np.zeros((ny, nx), dtype=np.int32)
+    condition_map = np.full((ny, nx), np.inf)
+    failed = np.ones((ny, nx), dtype=bool)
+    n_pixel_map = np.zeros((ny, nx), dtype=np.int32)
+
+    lam_offsets = np.arange(nlam) * (nx * ny)
+
+    for yy in range(ny):
+        for xx in range(nx):
+
+            cols = xx + yy * nx + lam_offsets
+
+            R_cut = R_csc[:, cols]
+
+            rows = np.unique(R_cut.indices)
+            rows = rows[good[rows]]
+
+            n_pixel_map[yy, xx] = len(rows)
+
+            if len(rows) == 0:
+                continue
+
+            try:
+                # Same weighted response matrix as the
+                # per-lenslet LSMR extraction.
+
+                R_fit = (
+                    R_cut.tocsr()[rows].toarray()
+                    * weights[rows, None]
+                )
+
+                # Original diagonal Hessian approximation.
+
+                hdiag = np.sum(R_fit**2, axis=0)
+
+                var_diag = np.full(nlam, np.inf)
+
+                valid_diag = (
+                    np.isfinite(hdiag) & (hdiag > 0)
+                )
+
+                var_diag[valid_diag] = (
+                    1.0 / hdiag[valid_diag]
+                )
+
+                diagonal_uncertainty[:, yy, xx] = (
+                    np.sqrt(var_diag)
+                )
+
+                # SVD of the weighted response matrix.
+                #
+                # R_fit = U S V^T
+                #
+                # Covariance = V S^-2 V^T
+
+                _, s, Vt = np.linalg.svd(
+                    R_fit,
+                    full_matrices=False
+                )
+
+                if s.size == 0 or s[0] <= 0:
+                    continue
+
+                keep = s > rcond * s[0]
+                rank = np.count_nonzero(keep)
+
+                rank_map[yy, xx] = rank
+
+                if rank != nlam:
+                    continue
+
+                condition_map[yy, xx] = s[0] / s[-1]
+
+                # Only the covariance diagonal is required.
+                # No need to construct the full inverse.
+
+                var_cov = np.sum(
+                    (Vt.T / s[None, :])**2,
+                    axis=1
+                )
+
+                if not np.all(
+                    np.isfinite(var_cov) & (var_cov > 0)
+                ):
+                    continue
+
+                uncertainty[:, yy, xx] = np.sqrt(var_cov)
+
+                variance_ratio[:, yy, xx] = (
+                    var_cov * hdiag
+                )
+
+                failed[yy, xx] = False
+
+            except (ValueError, np.linalg.LinAlgError):
+                continue
+
+    elapsed = time.time() - start_time
+
+    logger.info(
+        "Per-lenslet covariance calculation finished "
+        "in %.2f seconds.", elapsed
+    )
+
+    logger.info(
+        "Successful lenslets: %d / %d",
+        np.count_nonzero(~failed),
+        ny * nx
+    )
+
+    logger.info(
+        "Failed or rank-deficient lenslets: %d",
+        np.count_nonzero(failed)
+    )
+
+    return {
+        "uncertainty": uncertainty,
+        "diagonal_uncertainty": diagonal_uncertainty,
+        "variance_ratio": variance_ratio,
+        "rank": rank_map,
+        "condition": condition_map,
+        "failed": failed,
+        "n_pixels": n_pixel_map,
+    }
+
+
 ##################################################################################################
 def get_base_output_dir(output_dir):
     output_dir = os.path.abspath(output_dir)
