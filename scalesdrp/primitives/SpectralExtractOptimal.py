@@ -259,7 +259,7 @@ class SpectralExtractOptimal(BasePrimitive):
             self.action.args.ccddata.header['WCSTYPE'] = ('LINEAR', 'WCS transformation type')
             self.action.args.ccddata.header.add_history('Optimal extraction completed.')
             if rmat_opt is not None:
-                self.action.args.ccddata.header['EXTFILE'] = (os.path.basename(mat_opt),'Spectral extraction calibration file')
+                self.action.args.ccddata.header['EXTFILE'] = (os.path.basename(rmat_opt),'Spectral extraction calibration file')
             scales_fits_writer(ccddata = opt_rslt,
                 table=self.action.args.table,
                 output_file=self.action.args.name,
