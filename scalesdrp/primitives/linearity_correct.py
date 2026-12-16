@@ -407,224 +407,561 @@ def apply_brandt_linearity_reference(
     return corrected_cube.astype(np.float32, copy=False)
 
 
-import matplotlib.pyplot as plt
 import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
 
 
-def plot_six_linearity_corrected_pixels(
+def plot_pixel_linearity_comparison(
     raw_cube,
     corrected_cube,
-    pixels,
-    *,
+    pixels=None,
     saturation_mask=None,
-    read_times=None,
-    figsize=(15, 9),
-    savepath=None,
-    dpi=200,
-    show=True,
+    applied_mask=None,
+    subtract_pedestal=False,
+    n_pedestal_reads=2,
+    output_dir="linearity_diagnostics",
+    filename="pixel_linearity_comparison.png",
+    random_seed=42,
+    dpi=300,
+    show=False,
+    saturation_map=None,
+    saturation_fraction=0.95,
 ):
     """
-    Plot raw and linearity-corrected ramps for six detector pixels.
+    Plot six individual pixel ramps before and after
+    detector linearity correction, including pixel-specific
+    saturation and linearity correction cutoffs.
 
     Parameters
     ----------
-    raw_cube : ndarray, shape (Nreads, H, W)
-        Original ramp cube.
+    raw_cube : ndarray
+        Ramp before linearity correction, shape (N, H, W).
 
-    corrected_cube : ndarray, shape (Nreads, H, W)
-        Linearity-corrected ramp cube.
+    corrected_cube : ndarray
+        Ramp after linearity correction, shape (N, H, W).
 
-    pixels : sequence of six (row, column) tuples
-        Pixels to display.
+    pixels : list of tuples, optional
+        Six pixel coordinates in (x, y) format.
+        If None, six valid pixels are selected randomly.
 
-    saturation_mask : ndarray, optional, shape (Nreads, H, W)
-        Boolean mask. Saturated reads are shown with open markers.
+    saturation_mask : ndarray, optional
+        Boolean mask of shape (N, H, W).
+        True indicates reads excluded from linearity correction.
 
-    read_times : ndarray, optional, shape (Nreads,)
-        Read times. If omitted, integer read number is used.
+    applied_mask : ndarray, optional
+        Boolean mask of shape (H, W).
+        True indicates pixels eligible for correction.
 
-    figsize : tuple
-        Figure size.
+    subtract_pedestal : bool
+        If True, plot pedestal-subtracted signal.
 
-    savepath : str or pathlib.Path, optional
-        Figure output path.
+    n_pedestal_reads : int
+        Number of initial reads used to estimate the pedestal.
+
+    output_dir : str or Path
+        Directory for saving the plot.
+
+    filename : str
+        Output plot filename.
+
+    random_seed : int
+        Seed for reproducible random pixel selection.
 
     dpi : int
-        Saved figure resolution.
+        Output figure resolution.
 
     show : bool
-        Display the figure.
+        Display the figure if True.
+
+    saturation_map : ndarray, optional
+        Pixel-specific absolute saturation levels in DN,
+        with shape (H, W).
+
+    saturation_fraction : float
+        Fraction of the pedestal-subtracted saturation level
+        used as the upper limit for linearity correction.
 
     Returns
     -------
-    fig, axes
+    fig : matplotlib.figure.Figure
+        Generated figure.
+
+    axes : ndarray
+        Array of subplot axes.
+
+    pixels : list
+        Selected pixel coordinates in (x, y) format.
     """
 
-    raw = np.asarray(raw_cube, dtype=np.float64)
-    corrected = np.asarray(corrected_cube, dtype=np.float64)
+    # --------------------------------------------------------
+    # Validate input cubes
+    # --------------------------------------------------------
+    raw_cube = np.asarray(raw_cube)
+    corrected_cube = np.asarray(corrected_cube)
 
-    if raw.ndim != 3:
+    if raw_cube.ndim != 3:
         raise ValueError(
-            "raw_cube must have shape (Nreads, H, W)"
+            "Input cubes must have shape (N, H, W)."
         )
 
-    if corrected.shape != raw.shape:
+    if raw_cube.shape != corrected_cube.shape:
         raise ValueError(
-            "corrected_cube must have the same shape as raw_cube"
+            "Raw and corrected cube shapes must match."
         )
 
-    pixels = [tuple(pixel) for pixel in pixels]
+    n_reads, height, width = raw_cube.shape
 
-    if len(pixels) != 6:
+    if not 1 <= n_pedestal_reads <= n_reads:
         raise ValueError(
-            "Exactly six (row, column) pixels must be supplied"
+            "Invalid number of pedestal reads."
         )
 
-    n_reads, height, width = raw.shape
-
-    if read_times is None:
-        x = np.arange(n_reads, dtype=float)
-        xlabel = "Read number"
-    else:
-        x = np.asarray(read_times, dtype=float)
-
-        if x.shape != (n_reads,):
-            raise ValueError(
-                f"read_times must have shape {(n_reads,)}"
-            )
-
-        xlabel = "Read time"
-
+    # --------------------------------------------------------
+    # Validate masks and saturation map
+    # --------------------------------------------------------
     if saturation_mask is not None:
+
         saturation_mask = np.asarray(
             saturation_mask,
             dtype=bool,
         )
 
-        if saturation_mask.shape != raw.shape:
+        if saturation_mask.shape != raw_cube.shape:
             raise ValueError(
-                "saturation_mask must have the same shape as raw_cube"
+                "Invalid saturation_mask shape."
             )
 
+    if applied_mask is not None:
+
+        applied_mask = np.asarray(
+            applied_mask,
+            dtype=bool,
+        )
+
+        if applied_mask.shape != (height, width):
+            raise ValueError(
+                "Invalid applied_mask shape."
+            )
+
+    if saturation_map is not None:
+
+        saturation_map = np.asarray(
+            saturation_map,
+            dtype=np.float64,
+        )
+
+        if saturation_map.shape != (height, width):
+            raise ValueError(
+                "Invalid saturation_map shape."
+            )
+
+    if not 0 < saturation_fraction <= 1:
+        raise ValueError(
+            "saturation_fraction must be between 0 and 1."
+        )
+
+    # --------------------------------------------------------
+    # Select six detector pixels
+    # --------------------------------------------------------
+    if pixels is None:
+
+        valid = np.ones(
+            (height, width),
+            dtype=bool,
+        )
+
+        # Check one read at a time to avoid allocating
+        # additional full-size 3D Boolean arrays.
+        for i in range(n_reads):
+
+            valid &= np.isfinite(raw_cube[i])
+            valid &= np.isfinite(corrected_cube[i])
+
+        if applied_mask is not None:
+            valid &= applied_mask
+
+        if saturation_map is not None:
+
+            valid &= np.isfinite(saturation_map)
+            valid &= saturation_map > 0
+
+        # Exclude the four-pixel reference border.
+        valid[:4, :] = False
+        valid[-4:, :] = False
+        valid[:, :4] = False
+        valid[:, -4:] = False
+
+        candidates = np.flatnonzero(valid)
+
+        if candidates.size < 6:
+            raise ValueError(
+                "Fewer than six valid pixels available."
+            )
+
+        rng = np.random.default_rng(random_seed)
+
+        selected = rng.choice(
+            candidates,
+            size=6,
+            replace=False,
+        )
+
+        yy, xx = np.unravel_index(
+            selected,
+            (height, width),
+        )
+
+        pixels = [
+            (int(x), int(y))
+            for x, y in zip(xx, yy)
+        ]
+
+    else:
+
+        pixels = list(pixels)
+
+        if len(pixels) != 6:
+            raise ValueError(
+                "Exactly six pixel coordinates required."
+            )
+
+    for x, y in pixels:
+
+        if not (0 <= x < width and 0 <= y < height):
+            raise ValueError(
+                f"Invalid pixel coordinate: ({x}, {y})"
+            )
+
+    # --------------------------------------------------------
+    # Create six-panel figure
+    # --------------------------------------------------------
     fig, axes = plt.subplots(
         2,
         3,
-        figsize=figsize,
-        sharex=False,
-        sharey=False,
+        figsize=(15, 8),
+        sharex=True,
+        constrained_layout=True,
     )
 
-    axes_flat = axes.ravel()
+    read_numbers = np.arange(n_reads)
 
-    for ax, (row, col) in zip(axes_flat, pixels):
-        if not (0 <= row < height and 0 <= col < width):
-            raise IndexError(
-                f"Pixel {(row, col)} is outside detector shape "
-                f"{(height, width)}"
-            )
+    # --------------------------------------------------------
+    # Plot individual pixel ramps
+    # --------------------------------------------------------
+    for i, (ax, (x, y)) in enumerate(
+        zip(axes.flat, pixels)
+    ):
 
-        raw_ramp = raw[:, row, col]
-        corrected_ramp = corrected[:, row, col]
+        raw = raw_cube[:, y, x].astype(np.float64)
 
-        finite_raw = np.isfinite(raw_ramp)
-        finite_corrected = np.isfinite(corrected_ramp)
-
-        ax.plot(
-            x[finite_raw],
-            raw_ramp[finite_raw],
-            "o-",
-            color="black",
-            markersize=3,
-            linewidth=1.1,
-            label="Raw",
+        corrected = corrected_cube[:, y, x].astype(
+            np.float64
         )
 
-        ax.plot(
-            x[finite_corrected],
-            corrected_ramp[finite_corrected],
-            "o-",
-            color="red",
-            markersize=3,
-            linewidth=1.3,
-            label="Corrected",
+        # Estimate pedestal from the original ramp.
+        pedestal = np.nanmedian(
+            raw[:n_pedestal_reads]
         )
 
-        if saturation_mask is not None:
-            saturated = saturation_mask[:, row, col]
+        if subtract_pedestal:
 
-            if np.any(saturated & finite_raw):
-                ax.scatter(
-                    x[saturated & finite_raw],
-                    raw_ramp[saturated & finite_raw],
-                    facecolors="none",
-                    edgecolors="orange",
-                    s=28,
-                    linewidths=1.0,
-                    label="Saturated",
-                    zorder=5,
+            raw -= pedestal
+            corrected -= pedestal
+
+        # ----------------------------------------------------
+        # Before linearity correction
+        # ----------------------------------------------------
+        ax.plot(
+            read_numbers,
+            raw,
+            color="tab:blue",
+            linewidth=1.8,
+            label="Before correction",
+        )
+
+        ax.scatter(
+            read_numbers,
+            raw,
+            color="tab:blue",
+            s=12,
+            alpha=0.8,
+            zorder=3,
+        )
+
+        # ----------------------------------------------------
+        # After linearity correction
+        # ----------------------------------------------------
+        ax.plot(
+            read_numbers,
+            corrected,
+            color="tab:orange",
+            linewidth=1.8,
+            linestyle="--",
+            label="After correction",
+        )
+
+        ax.scatter(
+            read_numbers,
+            corrected,
+            color="tab:orange",
+            s=12,
+            alpha=0.8,
+            zorder=3,
+        )
+
+        # ----------------------------------------------------
+        # Pixel-specific saturation and correction cutoffs
+        # ----------------------------------------------------
+        if saturation_map is not None:
+
+            sat_dn = saturation_map[y, x]
+
+            if (
+                np.isfinite(sat_dn)
+                and np.isfinite(pedestal)
+                and sat_dn > pedestal
+            ):
+
+                # Pedestal-subtracted saturation level.
+                sat_signal = sat_dn - pedestal
+
+                # Upper limit for linearity correction.
+                lin_limit = (
+                    saturation_fraction * sat_signal
                 )
 
-        difference = corrected_ramp - raw_ramp
-        finite_difference = np.isfinite(difference)
+                # Match the units of the plotted ramps.
+                if subtract_pedestal:
 
-        if np.any(finite_difference):
-            max_difference = np.max(
-                np.abs(difference[finite_difference])
+                    sat_plot = sat_signal
+                    lin_plot = lin_limit
+
+                else:
+
+                    sat_plot = sat_dn
+                    lin_plot = pedestal + lin_limit
+
+                # Actual saturation cutoff.
+                ax.axhline(
+                    y=sat_plot,
+                    color="tab:red",
+                    linestyle="--",
+                    linewidth=1.5,
+                    alpha=0.9,
+                    label="Saturation cutoff",
+                )
+
+                # Upper limit for linearity correction.
+                ax.axhline(
+                    y=lin_plot,
+                    color="tab:purple",
+                    linestyle=":",
+                    linewidth=1.5,
+                    alpha=0.9,
+                    label="Linearity correction cutoff",
+                )
+
+                # Display the cutoff values.
+                ax.text(
+                    0.03,
+                    0.97,
+                    f"Saturation: {sat_plot:.1f} DN\n"
+                    f"Correction limit: {lin_plot:.1f} DN",
+                    transform=ax.transAxes,
+                    fontsize=9,
+                    verticalalignment="top",
+                    horizontalalignment="left",
+                    bbox=dict(
+                        facecolor="white",
+                        edgecolor="none",
+                        alpha=0.8,
+                    ),
+                )
+
+            else:
+
+                ax.text(
+                    0.03,
+                    0.97,
+                    "Invalid saturation cutoff",
+                    transform=ax.transAxes,
+                    fontsize=9,
+                    color="tab:red",
+                    verticalalignment="top",
+                )
+
+        # ----------------------------------------------------
+        # Mark reads excluded from linearity correction
+        # ----------------------------------------------------
+        if saturation_mask is not None:
+
+            sat = saturation_mask[:, y, x]
+
+            if np.any(sat):
+
+                ax.scatter(
+                    read_numbers[sat],
+                    raw[sat],
+                    color="tab:red",
+                    marker="x",
+                    s=28,
+                    linewidths=1.2,
+                    zorder=5,
+                    label="Excluded reads",
+                )
+
+                # First read excluded from correction.
+                first_sat = np.flatnonzero(sat)[0]
+
+                ax.axvline(
+                    first_sat,
+                    color="tab:red",
+                    linestyle=":",
+                    linewidth=1.2,
+                    alpha=0.8,
+                )
+
+        # ----------------------------------------------------
+        # Maximum absolute correction
+        # ----------------------------------------------------
+        delta = corrected - raw
+
+        valid_reads = np.isfinite(delta)
+
+        if saturation_mask is not None:
+
+            valid_reads &= ~saturation_mask[:, y, x]
+
+        if applied_mask is not None:
+
+            valid_reads &= applied_mask[y, x]
+
+        if np.any(valid_reads):
+
+            max_delta = np.max(
+                np.abs(delta[valid_reads])
             )
-        else:
-            max_difference = np.nan
 
-        ax.set_title(
-            f"Pixel ({row}, {col})\n"
-            rf"max $|L-M|$ = {max_difference:.2f} DN",
-            fontsize=11,
+        else:
+
+            max_delta = np.nan
+
+        # Optional annotation.
+        # Uncomment if required.
+        #
+        # ax.text(
+        #     0.03,
+        #     0.75,
+        #     f"Max. correction = {max_delta:.2f} DN",
+        #     transform=ax.transAxes,
+        #     fontsize=9,
+        #     verticalalignment="top",
+        # )
+
+        # ----------------------------------------------------
+        # Panel title
+        # ----------------------------------------------------
+        title = (
+            f"({chr(97 + i)}) Pixel (x={x}, y={y})"
         )
 
-        ax.set_xlabel(xlabel)
-        ax.set_ylabel("Absolute detector count [DN]")
-        ax.grid(alpha=0.25)
+        if applied_mask is not None:
 
-    handles, labels = axes_flat[0].get_legend_handles_labels()
+            if not applied_mask[y, x]:
 
-    # Include any saturation label that may only occur in another panel.
-    for ax in axes_flat[1:]:
-        panel_handles, panel_labels = ax.get_legend_handles_labels()
+                title += "\nCorrection not applied"
 
-        for handle, label in zip(panel_handles, panel_labels):
-            if label not in labels:
-                handles.append(handle)
-                labels.append(label)
+        ax.set_title(
+            title,
+            fontsize=12,
+        )
 
-    fig.legend(
-        handles,
-        labels,
-        loc="upper center",
-        ncol=len(labels),
-        frameon=True,
-        bbox_to_anchor=(0.5, 1.01),
+        ax.grid(
+            alpha=0.2,
+            linestyle="--",
+        )
+
+        ax.tick_params(
+            labelsize=10,
+        )
+
+    # --------------------------------------------------------
+    # Common axis labels
+    # --------------------------------------------------------
+    fig.supxlabel(
+        "Read number",
+        fontsize=13,
+    )
+
+    ylabel = (
+        "Pedestal-subtracted signal (DN)"
+        if subtract_pedestal
+        else "Signal (DN)"
+    )
+
+    fig.supylabel(
+        ylabel,
+        fontsize=13,
     )
 
     fig.suptitle(
-        "Representative detector ramps before and after "
-        "linearity correction",
-        fontsize=15,
-        y=1.05,
+        "Detector Response Before and After "
+        "Linearity Correction",
+        fontsize=16,
+        fontweight="bold",
     )
 
-    fig.tight_layout()
+    # --------------------------------------------------------
+    # Collect unique legend entries
+    # --------------------------------------------------------
+    legend_entries = {}
 
-    if savepath is not None:
-        fig.savefig(
-            savepath,
-            dpi=dpi,
-            bbox_inches="tight",
+    for ax in axes.flat:
+
+        handles, labels = ax.get_legend_handles_labels()
+
+        legend_entries.update(
+            zip(labels, handles)
         )
+
+    axes[0, 0].legend(
+        legend_entries.values(),
+        legend_entries.keys(),
+        loc="lower right",
+        fontsize=9,
+        frameon=False,
+    )
+
+    # --------------------------------------------------------
+    # Save figure
+    # --------------------------------------------------------
+    output_dir = Path(output_dir)
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    output_path = output_dir / filename
+
+    fig.savefig(
+        output_path,
+        dpi=dpi,
+        bbox_inches="tight",
+        facecolor="white",
+    )
+
+    print(f"Saved plot: {output_path}")
+
+    print(
+        f"Selected pixels (x, y): {pixels}"
+    )
 
     if show:
         plt.show()
 
-    return fig, axes
-
+    return fig, axes, pixels
 
 
 
