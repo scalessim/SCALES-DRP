@@ -13,7 +13,7 @@ from scalesdrp.primitives.scales_file_primitives import scales_fits_writer
 from scalesdrp.core.scales_pkg_resources import get_resource_path
 import time
 from scipy import sparse
-from scipy.ndimage import median_filter, binary_dilation, label
+from scipy.ndimage import median_filter, binary_dilation, label, minimum_filter
 ######### bpm correction ############################
 # ============================================================
 # DQ BIT DEFINITIONS
@@ -875,3 +875,455 @@ def detect_transient_bad_pixels(
         return transient_mask, local_median, local_sigma, significance
 
     return transient_mask
+
+
+######################################################################
+
+def correct_bad_pixels(
+    final_slope,
+    uncert,
+    bpmap,
+    failed_mask=None,
+    min_good_pixels=4,
+    max_box_size=21,
+    uncertainty_limit=1e20,
+    ref_width=4,
+    exclude_zero_slope=True,
+    return_diagnostics=False,
+    logger=None,
+    *,
+    quality_map=None,
+    good_read_mask=None,
+    saturation_map=None,
+    ramp_cube=None,
+    fit_cube=None,
+    fit_info=None,
+    neighbor_radius=1,
+    min_valid_pairs=2,
+    exclude_saturated_sources=False,
+    sentinel_uncertainty=1e30,
+):
+    """Interpolate original master BPM and its exposure-dependent regions.
+
+    Parameters
+    ----------
+    final_slope, uncert : 2D arrays
+        Original fitted slope and standard-deviation maps, before BPM.
+    bpmap : 2D array
+        Master BPM: nonzero = bad.
+    failed_mask : 2D bool array or None
+        Original ramp-fit failures. Optional. If supplied, failed pixels
+        are excluded as donors even in master-BPM-only mode.
+    quality_map : 2D integer array or None
+        Original make_ramp_quality_mask DQ. Uses SATURATED=2,
+        SAT_NEIGHBOR=4, INVALID_SAT_MAP=8. Optional. Available DQ
+        flags are still used for donor exclusion in master-BPM mode.
+    good_read_mask : 3D bool array
+        Original read-validity mask passed to ramp fitting (True = usable).
+    saturation_map : 2D array
+        Same per-pixel saturation thresholds used to construct DQ and
+        good_read_mask. Required only for exposure-dependent expansion.
+    ramp_cube : 3D array
+        Same cube used to construct quality_map and good_read_mask.
+        Required only for exposure-dependent expansion. Assumes SCALES
+        make_ramp_quality_mask rejects reads
+        due to saturation, invalid thresholds and nonfinite read values,
+        with no other read-level rejection mixed into good_read_mask.
+    fit_cube : 3D array or None
+        Actual ramp-fitting cube if different from ramp_cube (e.g.,
+        linearity-corrected). Both cubes must contain finite values for
+        a read to count as valid. No full cube copies are made.
+    fit_info : dict or None
+        Optional original ramp-fit diagnostics. Known independent failure
+        flags (invalid_gain_mask, invalid_noise_mask, jump_emptied,
+        jump_failed) disqualify added neighbors, but not master BPM.
+    neighbor_radius : int
+        Must match the radius used by make_ramp_quality_mask.
+    min_valid_pairs : int
+        Match the ramp fitter's minimum adjacent read-pair requirement.
+        Default 2 = at least three consecutive usable reads or two
+        non-overlapping valid adjacent pairs, as appropriate to fitter.
+    min_good_pixels, max_box_size : int
+        Minimum original donors. Search expands from 3x3 to max_box_size.
+    exclude_zero_slope : bool
+        Exclude zero slopes from donors only.
+    exclude_saturated_sources : bool
+        Default permits successfully fitted pre-saturation science slopes
+        as donors. True excludes any saturation-flagged donor.
+    sentinel_uncertainty : float
+        Assigned to unrecoverable targets only; slopes remain unchanged.
+
+    Returns
+    -------
+    final_ramp, final_uncert [, diagnostics]
+        No inputs, DQ flags or original fit diagnostics are changed.
+        Corrected non-BPM pixels are only the identified BPM-induced
+        neighbors. The correction mask identifies interpolated estimates.
+        Propagated uncertainty assumes independent donor errors and does
+        not include interpolation-model error or shared-donor covariance.
+
+    Notes
+    -----
+    If any of failed_mask, quality_map, good_read_mask, saturation_map
+    or ramp_cube is None, or the supplied cube represents one read,
+    correction automatically uses only the master BPM. Missing optional
+    diagnostics do not prevent interpolation. Available failed-fit and
+    DQ masks still protect the donor pool. Malformed provided donor masks
+    raise errors; malformed timing inputs raise errors when expansion
+    is enabled. No unrelated failed pixels are ever added as targets.
+
+    To attribute a failed neighboring fit conservatively, require:
+      * SAT_NEIGHBOR and failed fit, but not INVALID_SAT_MAP;
+      * proximity to a directly saturated science BPM;
+      * earliest BPM saturation precedes every non-BPM/reference
+        saturation in the same footprint, including the target itself;
+      * fewer than min_valid_pairs after original masking but enough
+        finite pairs before the independently imposed cutoff if BPM
+        saturation propagation were removed.
+    Pixels that independently saturate later are eligible if the
+    counterfactual read-pair evidence supports BPM-induced failure.
+    Ambiguous cases are kept unchanged. This identifies masking-induced
+    failures, not proof of physical detector contamination.
+    """
+    slope = np.asarray(final_slope, dtype=np.float64)
+    sigma = np.asarray(uncert, dtype=np.float64)
+    bpm = np.asarray(bpmap) != 0
+    if slope.ndim != 2 or sigma.shape != slope.shape or bpm.shape != slope.shape:
+        raise ValueError("Slope, uncertainty and BPM must have matching 2D shapes.")
+    if not isinstance(max_box_size, (int, np.integer)) or max_box_size < 3 or max_box_size % 2 == 0:
+        raise ValueError("max_box_size must be odd and >= 3.")
+    if not isinstance(min_good_pixels, (int, np.integer)) or min_good_pixels < 1:
+        raise ValueError("min_good_pixels must be a positive integer.")
+    if not isinstance(min_valid_pairs, (int, np.integer)) or min_valid_pairs < 1:
+        raise ValueError("min_valid_pairs must be a positive integer.")
+    if not isinstance(neighbor_radius, (int, np.integer)) or neighbor_radius < 0:
+        raise ValueError("neighbor_radius must be a nonnegative integer.")
+    if not np.isfinite(uncertainty_limit) or uncertainty_limit <= 0:
+        raise ValueError("Invalid uncertainty_limit.")
+    if not np.isfinite(sentinel_uncertainty) or sentinel_uncertainty < uncertainty_limit:
+        raise ValueError("Invalid sentinel_uncertainty.")
+
+    ny, nx = slope.shape
+    if not isinstance(ref_width, (int, np.integer)) or ref_width < 0 or 2 * ref_width >= min(ny, nx):
+        raise ValueError("Invalid reference pixel width.")
+    science = np.ones(slope.shape, dtype=bool)
+    if ref_width:
+        science[:ref_width, :] = False
+        science[-ref_width:, :] = False
+        science[:, :ref_width] = False
+        science[:, -ref_width:] = False
+
+    final_ramp = slope.copy()
+    final_uncert = sigma.copy()
+    master_targets = bpm & science
+    failed = np.zeros(slope.shape, dtype=bool)
+    if failed_mask is not None:
+        failed = np.asarray(failed_mask, dtype=bool)
+        if failed.shape != slope.shape:
+            raise ValueError("Failed-mask shape mismatch.")
+
+    saturated = np.zeros(slope.shape, dtype=bool)
+    sat_neighbor = np.zeros_like(saturated)
+    invalid_sat_map = np.zeros_like(saturated)
+    saturated_bpm = np.zeros_like(saturated)
+    candidates = np.zeros_like(saturated)
+    ambiguous = np.zeros_like(saturated)
+    independent_fit_failure = np.zeros_like(saturated)
+    added_neighbors = np.zeros_like(saturated)
+    without_pair_evidence = np.zeros_like(saturated)
+    timing_mismatch = np.zeros_like(saturated)
+    independent_early_cutoff = np.zeros_like(saturated)
+
+    # 1. Determine whether enough inputs exist for neighbor expansion.
+    # None is a supported input state, not an error. Do not use truth
+    # values of numpy arrays here.
+    timing_inputs = {
+        "failed_mask": failed_mask,
+        "quality_map": quality_map,
+        "good_read_mask": good_read_mask,
+        "saturation_map": saturation_map,
+        "ramp_cube": ramp_cube,
+    }
+    missing_timing_inputs = tuple(
+        name for name, value in timing_inputs.items() if value is None
+    )
+    single_read = False
+    if ramp_cube is not None:
+        cube_shape = np.shape(ramp_cube)
+        single_read = (cube_shape == slope.shape
+                       or cube_shape == (1,) + slope.shape)
+    use_effective_bpm = not missing_timing_inputs and not single_read
+    correction_mode = "exposure_dependent" if use_effective_bpm else "master_only"
+
+    # Use any available DQ for donor protection even when the rest of
+    # the timing inputs are missing. Validate provided donor masks.
+    if quality_map is not None:
+        dq = np.asarray(quality_map)
+        if dq.shape != slope.shape or dq.dtype.kind not in "iu":
+            raise ValueError("quality_map must be a matching 2D integer array.")
+        saturated = (dq & 2) != 0
+        sat_neighbor = (dq & 4) != 0
+        invalid_sat_map = (dq & 8) != 0
+        saturated_bpm = master_targets & saturated
+
+    # Exposure-dependent footprint: only attributable to master BPM.
+    if use_effective_bpm:
+        reads = np.asarray(ramp_cube)
+        fit_reads = reads if fit_cube is None else np.asarray(fit_cube)
+        good_reads = np.asarray(good_read_mask)
+        if (reads.ndim != 3 or reads.shape[0] == 0 or reads.shape[1:] != slope.shape
+                or fit_reads.shape != reads.shape or good_reads.shape != reads.shape
+                or good_reads.dtype.kind != "b"):
+            raise ValueError("Ramp cubes and boolean good_read_mask must have matching (N,H,W) shapes.")
+
+        footprint = np.ones((2 * neighbor_radius + 1,) * 2, dtype=bool)
+        near_bpm = binary_dilation(saturated_bpm, structure=footprint)
+        # A target may itself saturate in later reads. This is not a
+        # reason to exclude it if the BPM caused the earlier failed fit.
+        candidates = (science & ~bpm & failed & sat_neighbor
+                      & ~invalid_sat_map & near_bpm)
+        sat_map = np.asarray(saturation_map)
+        if sat_map.shape != slope.shape:
+            raise ValueError("saturation_map must match slope shape.")
+
+        if fit_info is not None:
+            for key in ("invalid_gain_mask", "invalid_noise_mask",
+                        "jump_emptied", "jump_failed"):
+                if fit_info.get(key) is not None:
+                    mask = np.asarray(fit_info[key], dtype=bool)
+                    if mask.shape != slope.shape:
+                        raise ValueError(f"Invalid fit_info shape for {key}")
+                    independent_fit_failure |= mask
+        # Reconstruct saturation timing only in the candidate footprints.
+        # This avoids allocating a second full 3D threshold-crossing cube.
+        n_reads = reads.shape[0]
+        relevant = binary_dilation(candidates, structure=footprint)
+        valid_threshold = np.isfinite(sat_map) & (sat_map > 0)
+        sy, sx = np.where(relevant & valid_threshold)
+        first_direct = np.full(slope.shape, n_reads, dtype=np.int32)
+        if sy.size:
+            first = np.full(sy.size, n_reads, dtype=np.int32)
+            thresholds = sat_map[sy, sx]
+            for i in range(n_reads):
+                values = reads[i, sy, sx]
+                crossing = ((first == n_reads) & np.isfinite(values)
+                            & (values >= thresholds))
+                first[crossing] = i
+                if not np.any(first == n_reads):
+                    break
+            first_direct[sy, sx] = first
+
+        # Verify that the supplied ramp and saturation map match DQ.
+        dq_disagreement = relevant & (
+            ((first_direct < n_reads) != saturated)
+            | ((~valid_threshold) != invalid_sat_map)
+        )
+        timing_mismatch = candidates & binary_dilation(
+            dq_disagreement, structure=footprint
+        )
+
+        # Compare earliest BPM-induced cutoff and earliest independent
+        # cutoff (including the target itself and reference pixels).
+        size = 2 * neighbor_radius + 1
+        bpm_cutoff = minimum_filter(
+            np.where(master_targets, first_direct, n_reads),
+            size=size, mode="constant", cval=n_reads
+        )
+        other_cutoff = minimum_filter(
+            np.where(~master_targets, first_direct, n_reads),
+            size=size, mode="constant", cval=n_reads
+        )
+        actual_cutoff = np.minimum(bpm_cutoff, other_cutoff)
+        # An independent source that saturates earlier or at the same
+        # read is a competing cause; later saturation by itself is not.
+        ambiguous = (candidates & ~timing_mismatch
+                     & (bpm_cutoff >= other_cutoff))
+        possible = (candidates & ~timing_mismatch & ~ambiguous
+                    & ~independent_fit_failure)
+
+        # Count actual and counterfactual adjacent valid pairs. The
+        # counterfactual removes only saturation from master BPM pixels;
+        # all independently imposed saturation cutoffs remain.
+        yy, xx = np.where(possible)
+        if yy.size:
+            masked_pairs = np.zeros(yy.size, dtype=np.int32)
+            counterfactual_pairs = np.zeros(yy.size, dtype=np.int32)
+            finite_pairs = np.zeros(yy.size, dtype=np.int32)
+            consistent = np.ones(yy.size, dtype=bool)
+            cutoff_actual = actual_cutoff[yy, xx]
+            cutoff_without_bpm = other_cutoff[yy, xx]
+
+            for i in range(n_reads):
+                finite_mask = np.isfinite(reads[i, yy, xx])
+                finite_now = finite_mask & np.isfinite(fit_reads[i, yy, xx])
+                actual_read = good_reads[i, yy, xx]
+                expected_read = finite_mask & (i < cutoff_actual)
+                consistent &= actual_read == expected_read
+                masked_now = finite_now & actual_read
+                counterfactual_now = finite_now & (i < cutoff_without_bpm)
+                if i:
+                    masked_pairs += masked_prev & masked_now
+                    counterfactual_pairs += counterfactual_prev & counterfactual_now
+                    finite_pairs += finite_prev & finite_now
+                masked_prev = masked_now
+                counterfactual_prev = counterfactual_now
+                finite_prev = finite_now
+
+            timing_mismatch[yy[~consistent], xx[~consistent]] = True
+            # Counterfactual still fails specifically due to independently
+            # imposed saturation, even though enough finite reads exist.
+            early = (consistent & (masked_pairs < min_valid_pairs)
+                     & (counterfactual_pairs < min_valid_pairs)
+                     & (finite_pairs >= min_valid_pairs))
+            independent_early_cutoff[yy[early], xx[early]] = True
+            attributable = (consistent & (masked_pairs < min_valid_pairs)
+                            & (counterfactual_pairs >= min_valid_pairs))
+            added_neighbors[yy[attributable], xx[attributable]] = True
+            other_failure = consistent & ~attributable & ~early
+            without_pair_evidence[yy[other_failure], xx[other_failure]] = True
+
+    targets = master_targets | added_neighbors
+
+    # 2. Donors are original valid science pixels; all effective BPM
+    # targets and all failed fits are excluded from the donor pool.
+    invalid = (~np.isfinite(slope) | ~np.isfinite(sigma)
+               | (sigma <= 0) | (sigma >= uncertainty_limit)
+               | failed | invalid_sat_map)
+    if exclude_zero_slope:
+        invalid |= slope == 0
+    if exclude_saturated_sources:
+        invalid |= saturated | sat_neighbor
+    valid_sources = science & ~bpm & ~targets & ~invalid
+
+    # 3. Interpolate all targets from the fixed original donor mask.
+    # No immediate-neighbor requirement: a saturated BPM cluster may
+    # need donors outside its entire 3x3 footprint.
+    corrected_mask = np.zeros(slope.shape, dtype=bool)
+    box_size_map = np.zeros(slope.shape, dtype=np.int32)
+    neighbor_count_map = np.zeros(slope.shape, dtype=np.int32)
+    for y, x in zip(*np.where(targets)):
+        for sbox in range(3, max_box_size + 1, 2):
+            half = sbox // 2
+            ys, ye = max(0, y - half), min(ny, y + half + 1)
+            xs, xe = max(0, x - half), min(nx, x + half + 1)
+            yy, xx = np.where(valid_sources[ys:ye, xs:xe])
+            n_good = yy.size
+            if n_good < min_good_pixels:
+                continue
+            yy += ys
+            xx += xs
+            weights = 1.0 / np.hypot(yy - y, xx - x)
+            weights /= weights.sum()
+            v = np.sum(weights * slope[yy, xx])
+            u = np.sqrt(np.sum((weights * sigma[yy, xx]) ** 2))
+            if not np.isfinite(v) or not np.isfinite(u) or not (0 < u < uncertainty_limit):
+                continue
+            final_ramp[y, x] = v
+            final_uncert[y, x] = u
+            corrected_mask[y, x] = True
+            box_size_map[y, x] = sbox
+            neighbor_count_map[y, x] = n_good
+            break
+
+    unrecovered_mask = targets & ~corrected_mask
+    final_uncert[unrecovered_mask] = sentinel_uncertainty
+    corrected_master = corrected_mask & master_targets
+    corrected_neighbors = corrected_mask & added_neighbors
+    unrelated_failed = science & failed & ~targets
+
+    n_targets = int(targets.sum())
+    n_corrected = int(corrected_mask.sum())
+    n_unrecovered = int(unrecovered_mask.sum())
+    fraction = n_corrected / n_targets if n_targets else np.nan
+    messages = [
+        "", "=" * 65,
+        "EXPOSURE-DEPENDENT BAD PIXEL CORRECTION" if use_effective_bpm
+        else "MASTER BAD PIXEL CORRECTION",
+        "=" * 65,
+        f"Correction mode:                            {correction_mode}",
+        f"Master BPM pixels:                          {bpm.sum():,}",
+        f"Reference BPM pixels (untouched):           {(bpm & ~science).sum():,}",
+        f"Science master BPM:                         {master_targets.sum():,}",
+    ]
+    if use_effective_bpm:
+        messages.extend([
+            f"Directly saturated science BPM:             {saturated_bpm.sum():,}",
+            f"Candidate BPM-induced failed neighbours:    {candidates.sum():,}",
+            f"Candidates also directly saturated:         {(candidates & saturated).sum():,}",
+            f"Excluded earlier/tied independent saturation: {ambiguous.sum():,}",
+            f"Excluded independently insufficient pairs:  {independent_early_cutoff.sum():,}",
+            f"Excluded inconsistent DQ/read timing:       {timing_mismatch.sum():,}",
+            f"Excluded independent fit flags:              {(candidates & ~ambiguous & ~timing_mismatch & independent_fit_failure).sum():,}",
+            f"Excluded insufficient causal pair evidence: {without_pair_evidence.sum():,}",
+            f"Added BPM-induced neighbours:               {added_neighbors.sum():,}",
+            f"Added neighbours also saturated later:      {(added_neighbors & saturated).sum():,}",
+        ])
+    else:
+        if single_read:
+            messages.append("Neighbour expansion disabled: single-read exposure.")
+        if missing_timing_inputs:
+            messages.append("Neighbour expansion disabled; missing: "
+                            + ", ".join(missing_timing_inputs))
+        messages.append("Only master-BPM pixels are interpolation targets.")
+    messages.extend([
+        f"Effective BPM science targets:              {n_targets:,}",
+        f"Original valid donors:                       {valid_sources.sum():,}",
+        f"Corrected master BPM:                        {corrected_master.sum():,}",
+        f"Corrected added neighbours:                  {corrected_neighbors.sum():,}",
+        f"Successfully corrected total:               {n_corrected:,}",
+        f"Unrecoverable targets:                       {n_unrecovered:,}",
+        f"Recovery fraction:                           {100 * fraction:.6f}%",
+        ("Failed science fits outside effective BPM (untouched): "
+         + (f"{unrelated_failed.sum():,}" if failed_mask is not None
+            else "N/A (no failed-fit mask)")),
+        "", "Interpolation box distribution:",
+    ])
+    for sbox in range(3, max_box_size + 1, 2):
+        messages.append(f"  {sbox:2d} x {sbox:2d}: {np.count_nonzero(box_size_map == sbox):8,d}")
+    messages.append("=" * 65)
+    for msg in messages:
+        if logger is None:
+            print(msg)
+        else:
+            logger.info(msg)
+
+    diagnostics = {
+        "correction_mode": correction_mode,
+        "neighbor_expansion_enabled": use_effective_bpm,
+        "missing_timing_inputs": missing_timing_inputs,
+        "failed_mask_available": failed_mask is not None,
+        "quality_map_available": quality_map is not None,
+        "master_target_mask": master_targets,
+        "saturated_bpm_mask": saturated_bpm,
+        "candidate_neighbor_mask": candidates,
+        "ambiguous_neighbor_mask": ambiguous,
+        "independent_early_cutoff_mask": independent_early_cutoff,
+        "timing_mismatch_mask": timing_mismatch,
+        "directly_saturated_candidate_mask": candidates & saturated,
+        "independent_fit_failure_mask": independent_fit_failure,
+        "without_pair_evidence_mask": without_pair_evidence,
+        "added_neighbor_mask": added_neighbors,
+        "effective_bpm": targets,
+        "target_mask": targets,
+        "invalid_sources": invalid,
+        "valid_sources": valid_sources,
+        "corrected_mask": corrected_mask,
+        "corrected_master_mask": corrected_master,
+        "corrected_neighbor_mask": corrected_neighbors,
+        "unrecovered_mask": unrecovered_mask,
+        "unrelated_failed_mask": unrelated_failed,
+        "box_size_map": box_size_map,
+        "neighbor_count_map": neighbor_count_map,
+        "n_targets": n_targets,
+        "n_master_targets": int(master_targets.sum()),
+        "n_added_neighbors": int(added_neighbors.sum()),
+        "n_added_later_saturated_neighbors": int((added_neighbors & saturated).sum()),
+        "n_corrected": n_corrected,
+        "n_corrected_master": int(corrected_master.sum()),
+        "n_corrected_neighbors": int(corrected_neighbors.sum()),
+        "n_unrecovered": n_unrecovered,
+        "recovery_fraction": fraction,
+    }
+    if return_diagnostics:
+        return final_ramp, final_uncert, diagnostics
+    return final_ramp, final_uncert
