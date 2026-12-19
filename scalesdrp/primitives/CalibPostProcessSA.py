@@ -134,7 +134,7 @@ class CalibPostProcessSA(BasePrimitive):
                         gain = self.context.gain_ifs_slow
                         sat_map_file = self.context.sat_map_ifs_slow
 
-                if camera=='Im':
+                if camera=='IM':
                     bpm = self.context.bpm_img
                     master_bpm = fits.getdata(calib_dir+bpm)
                     if mclock == '9.0 MHz':
@@ -316,17 +316,29 @@ class CalibPostProcessSA(BasePrimitive):
                     "WAIT..........................")
 
                 options = dict(
-                    drop_fraction=self.config.instrument.drop_fraction,
-                    minimum_saturation_dn=self.config.instrument.minimum_saturation_dn,
-                    sustained_window=3,
-                    block_rows=32,
-                    maximum_iterations=5,
-                    minimum_detected_ramps=self.config.instrument.minimum_detected_ramps,
-                    fallback_saturation_dn=None)
+                    fraction=self.config.instrument.drop_fraction,
+                    plateau_fraction=0.05,
+                    tail_reads=8,
+                    skip_initial_reads=2,
+                    n_reference_differences=10,
+                    minimum_saturation_dn=(self.config.instrument.minimum_saturation_dn),
+                    minimum_detected_ramps=(self.config.instrument.minimum_detected_ramps),
+                    minimum_detection_fraction=0.5,
+                    maximum_ramp_scatter_fraction=0.10,
+                    block_rows=8,
+                    # Validation and interpolation
+                    validate=True,
+                    n_channels=4,
+                    ref_width=4,
+                    min_neighbors=4,
+                    max_neighbors=8,
+                    max_radius=10.0)
 
-                result = saturation_create.create_saturation_map(
+                result = saturation_create.create_saturation_map_plateau(
                     sat_data,
-                    **options)
+                    **options,
+                    logger=self.logger)
+
 
                 if camera=='IFS':
                     if mclock == '9.0 MHz':
@@ -336,7 +348,7 @@ class CalibPostProcessSA(BasePrimitive):
                     if mclock == '20.0 MHz':
                         sat_filename=self.context.sat_map_ifs_slow
 
-                if camera=='Im':
+                if camera=='IM':
                     if mclock == '9.0 MHz':
                         sat_filename=self.context.sat_map_img_fast0p6
                     if mclock == '5.0 MHz':
@@ -348,7 +360,17 @@ class CalibPostProcessSA(BasePrimitive):
                 sat_output_path = os.path.join(calib_dir,sat_filename)
                 sat_header = hdrm.copy()
                 sat_header.add_history("Input ramps were detector-corrected and linearity-corrected")
-                saturation_create.write_saturation_fits(
+                #saturation_create.write_saturation_fits(
+                #    result,
+                #    sat_output_path,
+                #    header=sat_header,
+                #    filenames=sat_filename,
+                #    camera=camera,
+                #    mclock=mclock,
+                #    exptime=exptime,
+                #    calibration_options=options,
+                #    overwrite=True)
+                saturation_create.write_plateau_saturation_fits(
                     result,
                     sat_output_path,
                     header=sat_header,
@@ -358,6 +380,7 @@ class CalibPostProcessSA(BasePrimitive):
                     exptime=exptime,
                     calibration_options=options,
                     overwrite=True)
+
                 fig, axes = saturation_create.plot_sat(
                     result,
                     title=f"Saturation calibration: {camera}, {mclock} MHz",
@@ -705,6 +728,8 @@ class CalibPostProcessSA(BasePrimitive):
                             subtract_global=self.config.instrument.rn_sub_global,
                             subtract_amp=self.config.instrument.rn_sub_amp,
                             subtract_row=self.config.instrument.rn_sub_row,
+                            subtract_col=True,
+                            subtract_channel_row=True,
                             exclude_ref_pixels=False,
                             initial_readnoise=None,
                             dark_current=None,
