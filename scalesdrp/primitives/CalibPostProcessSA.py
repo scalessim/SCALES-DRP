@@ -412,27 +412,36 @@ class CalibPostProcessSA(BasePrimitive):
                     f"N_FLAT={len(flat_files)}")
 
                 bpm_dark = []
+                bpm_dark_uncert = []
+                bpm_dark_chisq = []
                 dark_headers = []
 
                 for filename, filepath in zip(dark_files, dark_paths):
                     with fits.open(filepath, memmap=True) as hdul:
                         data = np.asarray(hdul[0].data,dtype=np.float32).copy()
+                        uncert = hdul["UNCERT"].data
+                        chisq = hdul["CHISQ"].data
                         header = hdul[0].header.copy()
 
                     if data.shape != (2048, 2048):
                         raise ValueError(
                             f"Invalid DARK slope shape: "
                             f"{filename}: {data.shape}")
-
                     bpm_dark.append(data)
+                    bpm_dark_uncert.append(uncert)
+                    bpm_dark_chisq.append(chisq)
                     dark_headers.append(header)
 
                 bpm_flat = []
+                bpm_flat_uncert = []
+                bpm_flat_chisq = []
                 flat_headers = []
 
                 for filename, filepath in zip(flat_files, flat_paths):
                     with fits.open(filepath, memmap=True) as hdul:
                         data = np.asarray(hdul[0].data,dtype=np.float32).copy()
+                        uncert = hdul["UNCERT"].data
+                        chisq = hdul["CHISQ"].data
                         header = hdul[0].header.copy()
 
                     if data.shape != (2048, 2048):
@@ -440,6 +449,8 @@ class CalibPostProcessSA(BasePrimitive):
                             f"Invalid FLATLAMP slope shape: "
                             f"{filename}: {data.shape}")
                     bpm_flat.append(data)
+                    bpm_flat_uncert.append(uncert)
+                    bpm_flat_chisq.append(chisq)
                     flat_headers.append(header)
                 bpm_dark = np.stack(bpm_dark, axis=0)
                 bpm_flat = np.stack(bpm_flat, axis=0)
@@ -473,11 +484,23 @@ class CalibPostProcessSA(BasePrimitive):
                     flat_low_response_thresh=self.config.instrument.ifs_flat_low_response_thresh,
                     flat_high_response_thresh=self.config.instrument.ifs_flat_high_response_thresh)
 
+                dark_failed_mask = bpm_create.identify_failed_ramp_fits(
+                    bpm_dark,
+                    bpm_dark_uncert,
+                    bpm_dark_chisq)
+
+                flat_failed_mask = bpm_create.identify_failed_ramp_fits(
+                    bpm_flat,
+                    bpm_flat_uncert,
+                    bpm_flat_chisq)
+
                 dark_bpm, dark_dq, dark_masks, dark_products = (
                     bpm_create.generate_bpm(
                         bpm_dark,
                         stack_name="Dark Stack",
                         mode="dark",
+                        failed_fit_mask=dark_failed_mask,
+                        min_valid_frames=3,
                         **dark_params))
 
                 flat_bpm, flat_dq, flat_masks, flat_products = (
@@ -485,14 +508,41 @@ class CalibPostProcessSA(BasePrimitive):
                         bpm_flat,
                         stack_name="Flat Stack",
                         mode="flat",
+                        failed_fit_mask=flat_failed_mask,
+                        min_valid_frames=3,
                         **flat_params))
 
                 combined_dq = dark_dq | flat_dq
-                combined_bpm = combined_dq != 0
+                combined_bpm = dark_bpm | flat_bpm
 
-                self.logger.info(f"Dark BPM pixels: {np.sum(dark_bpm)}")
-                self.logger.info(f"Flat BPM pixels: {np.sum(flat_bpm)}")
-                self.logger.info(f"Combined BPM pixels: {np.sum(combined_bpm)}")
+                print("Dark excluded pixels in BPM:",
+                    np.count_nonzero(
+                        dark_bpm & dark_masks["ramp_excluded"]))
+
+                print("Flat excluded pixels in BPM:",
+                    np.count_nonzero(
+                        flat_bpm & flat_masks["ramp_excluded"]))
+
+                print("Pixels excluded from both stacks in combined BPM:",
+                    np.count_nonzero(
+                        combined_bpm
+                        & dark_masks["ramp_excluded"]
+                        & flat_masks["ramp_excluded"]))
+
+                science_mask = (dark_masks["science_pixel"]& flat_masks["science_pixel"])
+                n_science = np.count_nonzero(science_mask)
+                n_dark = np.count_nonzero(dark_bpm & science_mask)
+                n_flat = np.count_nonzero(flat_bpm & science_mask)
+                n_combined = np.count_nonzero(combined_bpm & science_mask)
+                self.logger.info(
+                    f"Dark BPM pixels: {n_dark:,} "
+                    f"({100.0 * n_dark / n_science:.4f}%)")
+                self.logger.info(
+                    f"Flat BPM pixels: {n_flat:,} "
+                    f"({100.0 * n_flat / n_science:.4f}%)")
+                self.logger.info(
+                    f"Combined BPM pixels: {n_combined:,} "
+                    f"({100.0 * n_combined / n_science:.4f}%)")
 
                 bpm_header = bpm_create.create_bpm_header(
                     camera=camera,
@@ -502,10 +552,20 @@ class CalibPostProcessSA(BasePrimitive):
                     dark_params=dark_params,
                     flat_params=flat_params)
 
-                bpm_header["NBADPIX"] = (int(np.sum(combined_bpm)),"Total flagged pixels")
-                bpm_header["BADFRAC"] = (float(np.mean(combined_bpm)),"Fraction of flagged pixels")
+                bpm_header["NBADPIX"] = (int(np.count_nonzero(combined_bpm)),
+                    "Total flagged pixels including reference pixels")
+                bpm_header["BADFRAC"] = (float(np.mean(combined_bpm)),
+                    "Flagged fraction including reference pixels")
+                bpm_header["NSCIPIX"] = (int(n_science),
+                    "Number of science pixels")
+                bpm_header["NSCIBAD"] = (int(n_combined),
+                    "Number of flagged science pixels")
+                bpm_header["SCIBFRAC"] = (float(n_combined / n_science),
+                    "Fraction of flagged science pixels")
+                bpm_header["SCIBPCT"] = (float(100.0 * n_combined / n_science),
+                    "Percentage of flagged science pixels")
+
                 bpm_output_path = os.path.join(calib_dir,self.config.instrument.bpm_ifs)
-                #fits.PrimaryHDU(data=combined_bpm.astype(np.uint16),header=bpm_header,).writeto(bpm_output_path,overwrite=True)
                 fits.HDUList([
                     fits.PrimaryHDU(
                         data=combined_bpm.astype(np.uint16),
@@ -530,12 +590,16 @@ class CalibPostProcessSA(BasePrimitive):
                     flat_high_response_thresh=flat_params["flat_high_response_thresh"],
                     dark_min_frames_bad_spatial=dark_params["min_frames_bad_spatial"],
                     flat_min_frames_bad_spatial=flat_params["min_frames_bad_spatial"],
+                    dark_spatial_sigma_thresh=dark_params["spatial_sigma_thresh"],
+                    flat_spatial_sigma_thresh=flat_params["spatial_sigma_thresh"],
+                    map_dpi=320,
                     save_pdf=False)
                 self.logger.info(f"BPM diagnostics saved: {diagnostics['png_path']}")
                 plt.close(diagnostics["figure"])
+                plt.close(diagnostics["map_figure"])
                 self.logger.info(f"Finished Creating IFS bad pixel map: "f"{bpm_output_path}")
 
-            if camera == "Im":
+            if camera == "IM":
                 self.logger.info("Started Creating Imager bad pixel map")
 
                 dark_params = dict(
@@ -547,7 +611,15 @@ class CalibPostProcessSA(BasePrimitive):
                     row_suppression_fraction=self.config.instrument.im_dark_row_suppression_fraction,
                     dark_hot_sigma=self.config.instrument.im_dark_hot_sigma,
                     dark_cold_sigma=self.config.instrument.im_dark_cold_sigma,
-                    temporal_sigma_thresh=self.config.instrument.im_dark_temporal_sigma_thresh)
+                    temporal_sigma_thresh=self.config.instrument.im_dark_temporal_sigma_thresh,
+                    # Directional crosshatching verification
+                    directional_correction=True,
+                    directional_kernel_size=31,
+                    directional_sigma_thresh=2.0,
+                    directional_min_structure_fraction=0.70,
+                    directional_min_valid_fraction=0.50,
+                    directional_apply_to_hot=False,
+                    directional_nchans=4)
 
                 flat_params = dict(
                     temporal_sigma_thresh=self.config.instrument.im_flat_temporal_sigma_thresh,
@@ -559,13 +631,27 @@ class CalibPostProcessSA(BasePrimitive):
                     row_correction=self.config.instrument.im_flat_row_correction,
                     row_suppression_fraction=self.config.instrument.im_flat_row_suppression_fraction,
                     flat_low_response_thresh=self.config.instrument.im_flat_low_response_thresh,
-                    flat_high_response_thresh=self.config.instrument.im_flat_high_response_thresh)
+                    flat_high_response_thresh=self.config.instrument.im_flat_high_response_thresh,
+                    directional_correction=False)
+
+
+                dark_failed_mask = bpm_create.identify_failed_ramp_fits(
+                    bpm_dark,
+                    bpm_dark_uncert,
+                    bpm_dark_chisq)
+
+                flat_failed_mask = bpm_create.identify_failed_ramp_fits(
+                    bpm_flat,
+                    bpm_flat_uncert,
+                    bpm_flat_chisq)
 
                 dark_bpm, dark_dq, dark_masks, dark_products = (
                     bpm_create.generate_bpm(
                         bpm_dark,
                         stack_name="Dark Stack",
                         mode="dark",
+                        failed_fit_mask=dark_failed_mask,
+                        min_valid_frames=3,
                         **dark_params))
 
                 flat_bpm, flat_dq, flat_masks, flat_products = (
@@ -573,15 +659,12 @@ class CalibPostProcessSA(BasePrimitive):
                         bpm_flat,
                         stack_name="Flat Stack",
                         mode="flat",
+                        failed_fit_mask=flat_failed_mask,
+                        min_valid_frames=3,
                         **flat_params))
 
                 combined_dq = dark_dq | flat_dq
-                combined_bpm = combined_dq != 0
-
-                self.logger.info(f"Dark BPM pixels: {np.sum(dark_bpm)}")
-                self.logger.info(f"Flat BPM pixels: {np.sum(flat_bpm)}")
-                self.logger.info(f"Combined BPM pixels: {np.sum(combined_bpm)}")
-
+                combined_bpm = dark_bpm | flat_bpm
                 bpm_header = bpm_create.create_bpm_header(
                     camera=camera,
                     mclock=mclock,
@@ -589,11 +672,56 @@ class CalibPostProcessSA(BasePrimitive):
                     flat_files=flat_files,
                     dark_params=dark_params,
                     flat_params=flat_params)
+                
+                #bpm_create.save_category_maps(
+                #    output_dir=os.path.join(
+                #        self.config.instrument.plot_directory,
+                #        "bpm_directional_diagnostics",),
+                #    prefix=f"bpm_{camera}",
+                #    masks=dark_masks,
+                #    dq_map=dark_dq,
+                #    final_bpm=dark_bpm,
+                #    products=dark_products,)
 
-                bpm_header["NBADPIX"] = (int(np.sum(combined_bpm)),"Total flagged pixels")
-                bpm_header["BADFRAC"] = (float(np.mean(combined_bpm)),"Fraction of flagged pixels")
+                #bpm_create.save_category_maps(
+                #    output_dir=os.path.join(
+                #        self.config.instrument.plot_directory,
+                #        "bpm_directional_diagnostics",),
+                #    prefix=f"bpm_{camera}_flat",
+                #    masks=flat_masks,
+                #    dq_map=flat_dq,
+                #    final_bpm=flat_bpm,
+                #    products=flat_products,)
+
+                science_mask = (dark_masks["science_pixel"]& flat_masks["science_pixel"])
+                n_science = np.count_nonzero(science_mask)
+                n_dark = np.count_nonzero(dark_bpm & science_mask)
+                n_flat = np.count_nonzero(flat_bpm & science_mask)
+                n_combined = np.count_nonzero(combined_bpm & science_mask)
+                self.logger.info(
+                    f"Dark BPM pixels: {n_dark:,} "
+                    f"({100.0 * n_dark / n_science:.4f}%)")
+                self.logger.info(
+                    f"Flat BPM pixels: {n_flat:,} "
+                    f"({100.0 * n_flat / n_science:.4f}%)")
+                self.logger.info(
+                    f"Combined BPM pixels: {n_combined:,} "
+                    f"({100.0 * n_combined / n_science:.4f}%)")
+
+                bpm_header["NBADPIX"] = (int(np.count_nonzero(combined_bpm)),
+                    "Total flagged pixels including reference pixels")
+                bpm_header["BADFRAC"] = (float(np.mean(combined_bpm)),
+                    "Flagged fraction including reference pixels")
+                bpm_header["NSCIPIX"] = (int(n_science),
+                    "Number of science pixels")
+                bpm_header["NSCIBAD"] = (int(n_combined),
+                    "Number of flagged science pixels")
+                bpm_header["SCIBFRAC"] = (float(n_combined / n_science),
+                    "Fraction of flagged science pixels")
+                bpm_header["SCIBPCT"] = (float(100.0 * n_combined / n_science),
+                    "Percentage of flagged science pixels")
+                
                 bpm_output_path = os.path.join(calib_dir,self.config.instrument.bpm_img)
-                #fits.PrimaryHDU(data=combined_bpm.astype(np.uint16),header=bpm_header,).writeto(bpm_output_path,overwrite=True)
                 fits.HDUList([
                     fits.PrimaryHDU(
                         data=combined_bpm.astype(np.uint16),
@@ -617,11 +745,14 @@ class CalibPostProcessSA(BasePrimitive):
                     flat_high_response_thresh=flat_params["flat_high_response_thresh"],
                     dark_min_frames_bad_spatial=dark_params["min_frames_bad_spatial"],
                     flat_min_frames_bad_spatial=flat_params["min_frames_bad_spatial"],
+                    dark_spatial_sigma_thresh=dark_params["spatial_sigma_thresh"],
+                    flat_spatial_sigma_thresh=flat_params["spatial_sigma_thresh"],
+                    map_dpi=320,
                     save_pdf=False)
                 self.logger.info(f"BPM diagnostics saved: {diagnostics['png_path']}")
                 plt.close(diagnostics["figure"])
+                plt.close(diagnostics["map_figure"])
                 self.logger.info(f"Finished Creating Im bad pixel map: "f"{bpm_output_path}")
-
         #---------------------------------------------------------------------------------------------
         if create_readnoise:
 
@@ -695,7 +826,7 @@ class CalibPostProcessSA(BasePrimitive):
                         rn_filename=self.context.sig_map_ifs_slow
                         gain = self.context.gain_ifs_slow
 
-                if camera=='Im':
+                if camera=='IM':
                     if mclock == '9.0 MHz':
                         rn_filename=self.context.sig_map_img_fast0p6
                         gain = self.context.gain_img_fast0p6
@@ -709,7 +840,7 @@ class CalibPostProcessSA(BasePrimitive):
                 rn_output_path = os.path.join(calib_dir,rn_filename)
                 
                 if rn_method == "brandt":
-                    rn, cds_noise, n_good, bad_rn, header = (
+                    rn_dn, cds_noise_dn, n_good, bad_rn, header = (
                         rn_create.readnoise_brandt_from_dark_ramps(
                             paths,
                             clip_sigma=float(getattr(self.config.instrument, "rn_clip_sigma", None) or 6.0),
@@ -728,14 +859,38 @@ class CalibPostProcessSA(BasePrimitive):
                             subtract_global=self.config.instrument.rn_sub_global,
                             subtract_amp=self.config.instrument.rn_sub_amp,
                             subtract_row=self.config.instrument.rn_sub_row,
-                            subtract_col=True,
-                            subtract_channel_row=True,
+                            subtract_col=False,
+                            subtract_channel_row=False,
                             exclude_ref_pixels=False,
                             initial_readnoise=None,
                             dark_current=None,
                             clip_sigma=float(getattr(self.config.instrument, "rn_clip_sigma", None) or 10.0),
                             min_good_fraction=0.8,
                             min_good=self.config.instrument.min_rn_reads))
+
+                if self.config.instrument.subtract_row_median==True:
+                    rn_dn,cds_noise_dn = reference.correct_slope_pickup(
+                        rn_dn,
+                        cds_noise_dn,
+                        axis="row",
+                        method="highpass",
+                        highpass_size=401,
+                        per_amp=False, #best formance when per_amp=False
+                        nchans=4,
+                        ref_width=4,
+                        preserve_level=True)
+
+                if self.config.instrument.subtract_col_median==True:
+                    rn_dn,cds_noise_dn = reference.correct_slope_pickup(
+                        rn_dn,
+                        cds_noise_dn,
+                        axis="col",
+                        method="highpass",
+                        highpass_size=401,
+                        per_amp=False, #best formance when per_amp=False
+                        nchans=4,
+                        ref_width=4,
+                        preserve_level=True)
 
                 hdul = fits.HDUList([fits.PrimaryHDU(data=rn_dn.astype(np.float32),header=header,),
                     fits.ImageHDU(data=cds_noise_dn.astype(np.float32),name="CDS_NOISE_DN",),
