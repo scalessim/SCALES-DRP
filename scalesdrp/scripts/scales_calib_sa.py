@@ -379,7 +379,8 @@ def main():
     framework.context.rn_sub_global = scales_config.rn_sub_global
     framework.context.rn_sub_amp = scales_config.rn_sub_amp
     framework.context.rn_sub_row = scales_config.rn_sub_row
-    
+    framework.subtract_col_median = scales_config.subtract_col_median
+    framework.subtract_row_median = scales_config.subtract_row_median
 
     # implement the group mode
     if args.group_mode is True:
