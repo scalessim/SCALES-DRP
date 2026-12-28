@@ -197,13 +197,12 @@ class StartCalibSA(BasePrimitive):
 
         existing_products = {}
 
-        if not self.context.clobber:
+        if self.config.instrument.clobber is False:
             for suffix in requested_suffixes:
                 existing_products[suffix] = scbasic.find_existing_proc_file(
                     input_filename=filename,
                     redux_dir=self.config.instrument.output_directory,
-                    suffix=suffix,
-                )
+                    suffix=suffix)
             if all(existing_products[suffix] is not None for suffix in requested_suffixes):
                 self.logger.info("All requested products %s exist for %s; skipping", requested_suffixes, filename)
                 return self.action.args
@@ -362,8 +361,7 @@ class StartCalibSA(BasePrimitive):
 
             else:
                 self.action.args.ccddata.header = hdr
-                self.action.args.ccddata.data = sci_im_full_original
-
+                self.action.args.ccddata.data = sci_im_full_original #input_data #
                 scales_fits_writer(
                     self.action.args.ccddata,
                     table=self.action.args.table,
@@ -588,6 +586,30 @@ class StartCalibSA(BasePrimitive):
                     "Skipping L12 write.")
                 return self.action.args
 
+            if self.config.instrument.subtract_row_median==True:
+                final_slope,uncert = reference.correct_slope_pickup(
+                    final_slope,
+                    uncert,
+                    axis="row",
+                    method="highpass",
+                    highpass_size=201,
+                    per_amp=False,
+                    nchans=4,
+                    ref_width=4,
+                    preserve_level=True)
+
+            if self.config.instrument.subtract_col_median==True:
+                final_slope,uncert = reference.correct_slope_pickup(
+                    final_slope,
+                    uncert,
+                    axis="col",
+                    method="highpass",
+                    highpass_size=201,
+                    per_amp=False,
+                    nchans=4,
+                    ref_width=4,
+                    preserve_level=True)
+            
             self.action.args.ccddata.data = final_slope
             self.action.args.ccddata.uncertainty = StdDevUncertainty(uncert.astype(np.float32))
             if chisq is not None:
@@ -645,6 +667,7 @@ class StartCalibSA(BasePrimitive):
                     uncertainty_limit=1e20,
                     ref_width=4,
                     exclude_zero_slope=True,
+                    preserve_failed_fits=True,
                     return_diagnostics=True,
                     logger=self.logger))
 
@@ -666,29 +689,6 @@ class StartCalibSA(BasePrimitive):
             self.logger.info("+++++++++++ Bad pixel correction is turned off +++++++++++")
             final_ramp = final_slope
             final_uncert = uncert
-            
-        
-        #print('NaNs in the bpm corrected slope data=',np.isnan(final_ramp).sum())
-
-        if self.config.instrument.subtract_row_median==True:
-            for ii in range(len(final_ramp)):
-                final_ramp[ii]-=np.nanmedian(final_ramp[ii])
-
-        if self.config.instrument.subtract_col_median==True:
-            for ii in range(len(final_ramp[0])):
-                final_ramp[:,ii]-=np.nanmedian(final_ramp[:,ii])
-
-        if self.config.instrument.subtract_img_readout_channels==True:
-            bounds = 4+510*np.array(range(5))
-            bias = np.zeros([2048,2048])
-            for i in range(4):
-                xstart = bounds[i]
-                xstop = bounds[i+1]
-                arr = final_ramp[:,xstart:xstop]
-                med = np.nanmedian(arr)
-                bias[:,xstart:xstop] = med
-            final_ramp = final_ramp-bias
-
         self.action.args.ccddata.data = final_ramp
         self.action.args.ccddata.uncertainty = StdDevUncertainty(final_uncert.astype(np.float32))
 
