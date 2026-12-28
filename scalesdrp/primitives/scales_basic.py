@@ -208,8 +208,7 @@ def find_existing_proc_file1(
 
     proctab_path = os.path.join(
         redux_dir,
-        "scales.proc"
-    )
+        "scales.proc")
 
     if not os.path.isfile(proctab_path):
         return None
@@ -391,8 +390,7 @@ def find_existing_proc_file(
 
     proctab_path = os.path.join(
         redux_dir,
-        "scales.proc"
-    )
+        "scales.proc")
 
     if not os.path.isfile(proctab_path):
         return None
@@ -578,7 +576,6 @@ def find_existing_proc_file(
                 redux_dir,
                 found_name
             )
-
         if os.path.isfile(found_path):
             return found_path
 
@@ -7451,16 +7448,27 @@ def plot_read_correction_comparison(
     """
     Compare detector reads before and after ACN / 1/f correction.
 
+    Figure layout
+    -------------
+    Row 1: Before correction
+        First read | Last read | First read - Last read
+
+    Row 2: After correction
+        First read | Last read | First read - Last read
+
+    Each column uses identical color limits for the before
+    and after correction images.
+
     Parameters
     ----------
     cube_before : ndarray
-        Raw read cube with shape (n_reads, ny, nx).
+        Raw detector cube with shape (n_reads, ny, nx).
 
     cube_after : ndarray
-        Corrected read cube with the same shape.
+        Corrected detector cube with identical shape.
 
     output_dir : str or Path
-        Directory where the diagnostic figure is saved.
+        Directory for saving the diagnostic figure.
 
     filename : str
         Output figure filename.
@@ -7469,37 +7477,38 @@ def plot_read_correction_comparison(
         Figure title.
 
     unit : str
-        Detector signal unit, normally DN.
+        Detector signal units.
 
     percentile_range : tuple
-        Percentiles used to determine the common color limits
-        for before and after images in each row.
+        Common display percentiles for first and last reads.
 
     difference_percentile : float
-        Percentile of absolute differences used for symmetric
-        difference-image color limits.
+        Percentile of absolute deviations from the pooled
+        median used for displaying the difference images.
 
     dpi : int
         Output figure resolution.
 
     show : bool
-        Display figure interactively.
+        Display the figure interactively.
 
     Returns
     -------
     pathlib.Path
-        Path to the saved figure.
+        Path to the saved diagnostic figure.
 
     Notes
     -----
-    The difference is defined as:
+    Difference images are defined as:
 
-        difference = before - after
-
-    This represents the signal removed by the correction.
+        difference = first_read - last_read
 
     The function does not modify either input cube.
     """
+
+    import numpy as np
+    import matplotlib.pyplot as plt
+    from pathlib import Path
 
     # ---------------------------------------------------------
     # 1. Validate input cubes
@@ -7516,23 +7525,19 @@ def plot_read_correction_comparison(
 
     if cube_before.shape != cube_after.shape:
         raise ValueError(
-            "Input cube shapes do not match: "
+            f"Input cube shapes do not match: "
             f"{cube_before.shape} vs {cube_after.shape}"
         )
 
     n_reads, ny, nx = cube_before.shape
 
     if n_reads < 2:
-        raise ValueError(
-            "At least two reads are required."
-        )
+        raise ValueError("At least two reads are required.")
 
     p_low, p_high = percentile_range
 
     if not (0 <= p_low < p_high <= 100):
-        raise ValueError(
-            "Invalid percentile_range."
-        )
+        raise ValueError("Invalid percentile_range.")
 
     if not (0 < difference_percentile <= 100):
         raise ValueError(
@@ -7540,18 +7545,117 @@ def plot_read_correction_comparison(
         )
 
     # ---------------------------------------------------------
-    # 2. Select first and last reads
+    # 2. Extract first and last reads
     # ---------------------------------------------------------
 
-    read_indices = [0, n_reads - 1]
-    read_labels = [
-        "First Read",
-        "Last Read",
+    first_before = np.asarray(
+        cube_before[0],
+        dtype=np.float64,
+    )
+
+    last_before = np.asarray(
+        cube_before[-1],
+        dtype=np.float64,
+    )
+
+    first_after = np.asarray(
+        cube_after[0],
+        dtype=np.float64,
+    )
+
+    last_after = np.asarray(
+        cube_after[-1],
+        dtype=np.float64,
+    )
+
+    # ---------------------------------------------------------
+    # 3. Calculate first-last difference images
+    # ---------------------------------------------------------
+
+    diff_before =  last_before - first_before
+    diff_after =   last_after - first_after
+
+    images = [
+        [first_before, last_before, diff_before],
+        [first_after, last_after, diff_after],
     ]
+
+    # ---------------------------------------------------------
+    # 4. Estimate common color limits
+    # ---------------------------------------------------------
+
+    def get_common_limits(image1, image2, difference=False):
+
+        combined = np.concatenate([
+            image1[np.isfinite(image1)],
+            image2[np.isfinite(image2)],
+        ])
+
+        if combined.size == 0:
+            raise ValueError(
+                "No finite values available for plotting."
+            )
+
+        if difference:
+
+            # Center the display around the common median
+            # of the difference images.
+            center = np.median(combined)
+
+            delta = np.percentile(
+                np.abs(combined - center),
+                difference_percentile,
+            )
+
+            if not np.isfinite(delta) or delta <= 0:
+                delta = max(abs(center) * 0.01, 1e-6)
+
+            vmin = center - delta
+            vmax = center + delta
+
+        else:
+
+            vmin, vmax = np.percentile(
+                combined,
+                [p_low, p_high],
+            )
+
+            if vmax <= vmin:
+                delta = max(abs(vmin) * 0.01, 1e-6)
+                vmin -= delta
+                vmax += delta
+
+        return vmin, vmax
+
+    first_limits = get_common_limits(
+        first_before,
+        first_after,
+    )
+
+    last_limits = get_common_limits(
+        last_before,
+        last_after,
+    )
+
+    diff_limits = get_common_limits(
+        diff_before,
+        diff_after,
+        difference=True,
+    )
+
+    color_limits = [
+        first_limits,
+        last_limits,
+        diff_limits,
+    ]
+
+    # ---------------------------------------------------------
+    # 5. Create diagnostic figure
+    # ---------------------------------------------------------
 
     fig, axes = plt.subplots(
         2, 3,
-        figsize=(18, 11),
+        figsize=(18, 12),
         constrained_layout=True,
     )
 
@@ -7561,175 +7665,65 @@ def plot_read_correction_comparison(
         fontweight="bold",
     )
 
+    column_titles = [
+        f"First Read (Read 0)",
+        f"Last Read (Read {n_reads - 1})",
+        " Last Read - First Read",
+    ]
+
+    row_labels = [
+        "Before Correction",
+        "After Correction",
+    ]
+
     # ---------------------------------------------------------
-    # 3. Plot each selected read
+    # 6. Plot detector images
     # ---------------------------------------------------------
 
-    for row, (read_idx, read_label) in enumerate(
-        zip(read_indices, read_labels)
-    ):
+    for row in range(2):
 
-        before = np.asarray(
-            cube_before[read_idx],
-            dtype=np.float64,
-        )
+        for col in range(3):
 
-        after = np.asarray(
-            cube_after[read_idx],
-            dtype=np.float64,
-        )
+            ax = axes[row, col]
 
-        difference = before - after
+            vmin, vmax = color_limits[col]
 
-        # -----------------------------------------------------
-        # Common display scale for before and after
-        # -----------------------------------------------------
-
-        combined = np.concatenate([
-            before[np.isfinite(before)],
-            after[np.isfinite(after)],
-        ])
-
-        if combined.size == 0:
-            raise ValueError(
-                f"No finite values in read {read_idx}."
+            im = ax.imshow(
+                images[row][col],
+                origin="lower",
+                cmap="viridis",
+                vmin=vmin,
+                vmax=vmax,
+                interpolation="nearest",
+                aspect="equal",
             )
 
-        vmin, vmax = np.percentile(
-            combined,
-            [p_low, p_high],
-        )
-
-        if vmax <= vmin:
-            delta = max(abs(vmin) * 0.01, 1e-6)
-            vmin -= delta
-            vmax += delta
-
-        # -----------------------------------------------------
-        # Symmetric difference scale centered at zero
-        # -----------------------------------------------------
-
-        finite_diff = difference[
-            np.isfinite(difference)
-        ]
-
-        if finite_diff.size == 0:
-            raise ValueError(
-                f"No finite difference values "
-                f"in read {read_idx}."
+            ax.set_title(
+                f"{row_labels[row]}\n"
+                f"{column_titles[col]}",
+                fontsize=12,
             )
 
-        diff_limit = np.percentile(
-            np.abs(finite_diff),
-            difference_percentile,
-        )
-
-        if not np.isfinite(diff_limit) or diff_limit <= 0:
-            diff_limit = 1e-6
-
-        diff_norm = TwoSlopeNorm(
-            vmin=-diff_limit,
-            vcenter=0,
-            vmax=diff_limit,
-        )
-
-        # -----------------------------------------------------
-        # Panel 1: Before correction
-        # -----------------------------------------------------
-
-        ax = axes[row, 0]
-
-        im = ax.imshow(
-            before,
-            origin="lower",
-            cmap="viridis",
-            vmin=vmin,
-            vmax=vmax,
-            interpolation="nearest",
-        )
-
-        ax.set_title(
-            f"{read_label} (Read {read_idx}) — Before"
-        )
-
-        fig.colorbar(
-            im,
-            ax=ax,
-            label=unit,
-            fraction=0.046,
-            pad=0.04,
-        )
-
-        # -----------------------------------------------------
-        # Panel 2: After correction
-        # -----------------------------------------------------
-
-        ax = axes[row, 1]
-
-        im = ax.imshow(
-            after,
-            origin="lower",
-            cmap="viridis",
-            vmin=vmin,
-            vmax=vmax,
-            interpolation="nearest",
-        )
-
-        ax.set_title(
-            f"{read_label} (Read {read_idx}) — After"
-        )
-
-        fig.colorbar(
-            im,
-            ax=ax,
-            label=unit,
-            fraction=0.046,
-            pad=0.04,
-        )
-
-        # -----------------------------------------------------
-        # Panel 3: Difference image
-        # -----------------------------------------------------
-
-        ax = axes[row, 2]
-
-        im = ax.imshow(
-            difference,
-            origin="lower",
-            cmap="RdBu_r",
-            norm=diff_norm,
-            interpolation="nearest",
-        )
-
-        ax.set_title(
-            f"{read_label} — Before − After"
-        )
-
-        fig.colorbar(
-            im,
-            ax=ax,
-            label=unit,
-            fraction=0.046,
-            pad=0.04,
-        )
-
-        # -----------------------------------------------------
-        # Axis labels
-        # -----------------------------------------------------
-
-        for ax in axes[row]:
+            fig.colorbar(
+                im,
+                ax=ax,
+                label=unit,
+                fraction=0.046,
+                pad=0.04,
+            )
 
             ax.set_xlabel("Detector X (pixel)")
             ax.set_ylabel("Detector Y (pixel)")
 
-            ax.set_xlim(0, nx - 1)
-            ax.set_ylim(0, ny - 1)
+            ax.set_xlim(-0.5, nx - 0.5)
+            ax.set_ylim(-0.5, ny - 0.5)
 
     # ---------------------------------------------------------
-    # 4. Save figure
+    # 7. Save figure
     # ---------------------------------------------------------
 
     output_dir = Path(output_dir)
+
     output_dir.mkdir(
         parents=True,
         exist_ok=True,
