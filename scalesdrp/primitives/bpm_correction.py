@@ -902,6 +902,7 @@ def correct_bad_pixels(
     min_valid_pairs=2,
     exclude_saturated_sources=False,
     sentinel_uncertainty=1e30,
+    preserve_failed_fits=False,
 ):
     """Interpolate original master BPM and its exposure-dependent regions.
 
@@ -1182,7 +1183,27 @@ def correct_bad_pixels(
             other_failure = consistent & ~attributable & ~early
             without_pair_evidence[yy[other_failure], xx[other_failure]] = True
 
-    targets = master_targets | added_neighbors
+    #targets = master_targets | added_neighbors
+    # All potential BPM correction targets.
+    original_targets = master_targets | added_neighbors
+
+    if preserve_failed_fits:
+
+        if failed_mask is None:
+            raise ValueError(
+                "failed_mask is required when "
+                "preserve_failed_fits=True.")
+
+        # Defer all failed ramp fits to independent handling.
+        targets = original_targets & ~failed
+
+    else:
+
+        # Retain the existing exposure-dependent correction.
+        targets = original_targets.copy()
+
+    # Failed fits deliberately excluded from BPM correction.
+    deferred_failed = original_targets & ~targets
 
     # 2. Donors are original valid science pixels; all effective BPM
     # targets and all failed fits are excluded from the donor pool.
@@ -1229,8 +1250,8 @@ def correct_bad_pixels(
     final_uncert[unrecovered_mask] = sentinel_uncertainty
     corrected_master = corrected_mask & master_targets
     corrected_neighbors = corrected_mask & added_neighbors
-    unrelated_failed = science & failed & ~targets
-
+    #unrelated_failed = science & failed & ~targets
+    unrelated_failed = (science & failed & ~original_targets)
     n_targets = int(targets.sum())
     n_corrected = int(corrected_mask.sum())
     n_unrecovered = int(unrecovered_mask.sum())
@@ -1323,6 +1344,14 @@ def correct_bad_pixels(
         "n_corrected_neighbors": int(corrected_neighbors.sum()),
         "n_unrecovered": n_unrecovered,
         "recovery_fraction": fraction,
+        "preserve_failed_fits": preserve_failed_fits,
+        "original_target_mask": original_targets,
+        "deferred_failed_mask": deferred_failed,
+        "deferred_failed_master_mask": (deferred_failed & master_targets),
+        "deferred_failed_neighbor_mask": (deferred_failed & added_neighbors),
+        "failed_fit_donor_mask": (failed & valid_sources),
+        "corrected_failed_fit_mask": (failed & corrected_mask),
+        "n_deferred_failed": int(deferred_failed.sum()),
     }
     if return_diagnostics:
         return final_ramp, final_uncert, diagnostics
