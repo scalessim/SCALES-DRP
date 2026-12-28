@@ -470,9 +470,9 @@ class StartCalib(BasePrimitive):
                     uncertainty_limit=1e20,
                     ref_width=4,
                     exclude_zero_slope=True,
+                    preserve_failed_fits=True,
                     return_diagnostics=True,
                     logger=self.logger))
-
             self.action.args.ccddata.header['BPMCORR'] = (True,'Bad pixel map applied')
             self.action.args.ccddata.header['BPMFILE'] = (os.path.basename(bpm),'Bad pixel map used')
             self.action.args.ccddata.header.add_history('Bad pixel correction applied.')
@@ -496,25 +496,31 @@ class StartCalib(BasePrimitive):
             self.action.args.ccddata.header['BPMFILE'] = ('NONE','Bad pixel map used')
 
         #print('NaNs in the bpm corrected slope data=',np.isnan(final_ramp).sum())
-
         if self.config.instrument.subtract_row_median==True:
-            for ii in range(len(final_ramp)):
-                final_ramp[ii]-=np.nanmedian(final_ramp[ii])
+            self.logger.info("+++++++++++ Row-level pickup noise correction started +++++++++++")
+            final_ramp,final_uncert = reference.correct_slope_pickup(
+                final_ramp,
+                final_uncert,
+                axis="row",
+                method="highpass",
+                highpass_size=201,
+                per_amp=False,
+                nchans=4,
+                ref_width=4,
+                preserve_level=True)
 
         if self.config.instrument.subtract_col_median==True:
-            for ii in range(len(final_ramp[0])):
-                final_ramp[:,ii]-=np.nanmedian(final_ramp[:,ii])
-
-        if self.config.instrument.subtract_img_readout_channels==True:
-            bounds = 4+510*np.array(range(5))
-            bias = np.zeros([2048,2048])
-            for i in range(4):
-                xstart = bounds[i]
-                xstop = bounds[i+1]
-                arr = final_ramp[:,xstart:xstop]
-                med = np.nanmedian(arr)
-                bias[:,xstart:xstop] = med
-            final_ramp = final_ramp-bias
+            self.logger.info("+++++++++++ Column-level pickup noise correction started +++++++++++")
+            final_ramp,final_uncert = reference.correct_slope_pickup(
+                final_ramp,
+                final_uncert,
+                axis="col",
+                method="highpass",
+                highpass_size=201,
+                per_amp=False,
+                nchans=4,
+                ref_width=4,
+                preserve_level=True)        
 
         self.action.args.ccddata.data = final_ramp
         self.action.args.ccddata.uncertainty = StdDevUncertainty(final_uncert.astype(np.float32))
