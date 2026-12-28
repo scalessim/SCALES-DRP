@@ -282,6 +282,7 @@ class RampFit(BasePrimitive):
                     uncertainty_limit=1e20,
                     ref_width=4,
                     exclude_zero_slope=True,
+                    preserve_failed_fits=True,
                     return_diagnostics=True,
                     logger=self.logger))
                 self.action.args.ccddata.header['BPMCORR'] = (True,'Bad pixel map applied')
