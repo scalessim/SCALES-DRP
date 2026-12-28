@@ -2440,3 +2440,491 @@ def masked_row_destripe(data, sigma_thresh=2.0, dilate_iter=3, n_passes=2):
 
         corrected = data - row_baseline[:, None]
         return corrected #, row_baseline, mask
+
+
+from scipy.ndimage import median_filter, gaussian_filter1d
+
+
+def correct_slope_pickup1(
+    image,
+    axis="row",
+    method="highpass",
+    highpass_size=101,
+    smooth_sigma=2.0,
+    per_amp=False,
+    nchans=4,
+    ref_width=4,
+    bpm=None,
+    preserve_level=True,
+    in_place=False,
+    return_model=False,
+):
+    """
+    Correct residual horizontal or vertical pickup
+    noise in a 2D slope image.
+
+    Parameters
+    ----------
+    image : ndarray
+        2D slope image.
+
+    axis : {'row', 'col'}
+        Direction of pickup correction.
+
+    method : {'direct', 'highpass', 'smooth',
+              'smooth_highpass'}
+        direct:
+            Subtract the median profile.
+
+        highpass:
+            Subtract stripe-scale structure while
+            preserving slowly varying background.
+
+        smooth:
+            Subtract a Gaussian-smoothed profile.
+
+        smooth_highpass:
+            Subtract the smoothed stripe-scale profile.
+
+    highpass_size : int
+        Median-filter window size.
+
+    smooth_sigma : float
+        Gaussian smoothing sigma in detector pixels.
+
+    per_amp : bool
+        Estimate independent amplifier profiles.
+
+    bpm : ndarray or None
+        Bad pixel mask. True or nonzero indicates
+        pixels excluded from profile estimation.
+
+    preserve_level : bool
+        Preserve the mean additive detector level.
+
+    return_model : bool
+        Return the estimated pickup model.
+    """
+
+    arr = np.asarray(image)
+
+    if arr.ndim != 2:
+        raise ValueError("Input must be a 2D slope image.")
+
+    if not np.issubdtype(arr.dtype, np.floating):
+        arr = arr.astype(np.float32)
+    elif not in_place:
+        arr = arr.copy()
+
+    ny, nx = arr.shape
+
+    if axis not in ("row", "col"):
+        raise ValueError("axis must be 'row' or 'col'.")
+
+    if method not in (
+        "direct", "highpass", "smooth", "smooth_highpass"
+    ):
+        raise ValueError("Unknown correction method.")
+
+    if highpass_size < 3 or highpass_size % 2 == 0:
+        raise ValueError("highpass_size must be odd and >= 3.")
+
+    if smooth_sigma <= 0:
+        raise ValueError("smooth_sigma must be positive.")
+
+    if per_amp and nx % nchans != 0:
+        raise ValueError("Invalid amplifier geometry.")
+
+    if bpm is not None:
+        bpm = np.asarray(bpm, dtype=bool)
+
+        if bpm.shape != arr.shape:
+            raise ValueError("BPM shape mismatch.")
+
+    model = np.zeros_like(arr)
+
+    # Active detector region.
+    y0 = ref_width
+    y1 = ny - ref_width
+
+    if per_amp:
+        chsize = nx // nchans
+
+        regions = [
+            (
+                max(amp * chsize, ref_width),
+                min((amp + 1) * chsize, nx - ref_width),
+            )
+            for amp in range(nchans)
+        ]
+
+    else:
+        regions = [(ref_width, nx - ref_width)]
+
+    for x0, x1 in regions:
+
+        region = arr[y0:y1, x0:x1].copy()
+
+        # Exclude bad pixels from noise estimation.
+        if bpm is not None:
+            region[bpm[y0:y1, x0:x1]] = np.nan
+
+        region[~np.isfinite(region)] = np.nan
+
+        # Estimate the median profile.
+        if axis == "row":
+            profile = np.nanmedian(region, axis=1)
+        else:
+            profile = np.nanmedian(region, axis=0)
+
+        # Interpolate missing profile values.
+        valid = np.isfinite(profile)
+
+        if np.count_nonzero(valid) < 2:
+            continue
+
+        indices = np.arange(profile.size)
+
+        profile = np.interp(
+            indices,
+            indices[valid],
+            profile[valid],
+        )
+
+        # Estimate pickup model.
+        if method == "direct":
+
+            pickup = profile.copy()
+
+        elif method == "highpass":
+
+            background = median_filter(
+                profile,
+                size=highpass_size,
+                mode="reflect",
+            )
+
+            pickup = profile - background
+
+        elif method == "smooth":
+
+            pickup = gaussian_filter1d(
+                profile,
+                sigma=smooth_sigma,
+                mode="reflect",
+            )
+
+        elif method == "smooth_highpass":
+
+            background = median_filter(
+                profile,
+                size=highpass_size,
+                mode="reflect",
+            )
+
+            pickup = gaussian_filter1d(
+                profile - background,
+                sigma=smooth_sigma,
+                mode="reflect",
+            )
+
+        # Avoid changing the mean detector level.
+        if preserve_level:
+            pickup -= np.nanmean(pickup)
+
+        # Construct the 2D additive noise model.
+        if axis == "row":
+
+            model[y0:y1, x0:x1] = pickup[:, None]
+
+        else:
+
+            model[y0:y1, x0:x1] = pickup[None, :]
+
+    # Subtract only the estimated noise model.
+    arr -= model
+
+    if return_model:
+        return arr, model
+
+    return arr
+
+def correct_slope_pickup(
+    image,
+    uncertainty,
+    axis="row",
+    method="highpass",
+    highpass_size=201,
+    smooth_sigma=2.0,
+    per_amp=False,
+    nchans=4,
+    ref_width=4,
+    bpm=None,
+    preserve_level=True,
+    n_mc=32,
+    seed=42,
+    return_model=False,
+    return_diagnostics=False,
+):
+    """
+    Correct residual pickup noise in a slope image
+    and propagate the associated uncertainty.
+
+    Monte Carlo realizations are used to propagate
+    uncertainties through the complete correction,
+    including median estimation, high-pass filtering,
+    Gaussian smoothing and level preservation.
+
+    Parameters
+    ----------
+    image : ndarray
+        Input slope image.
+
+    uncertainty : ndarray
+        Input 1-sigma slope uncertainty.
+
+    n_mc : int
+        Number of Monte Carlo realizations.
+
+    seed : int
+        Random seed for reproducibility.
+
+    Returns
+    -------
+    corrected : ndarray
+        Pickup-corrected slope image.
+
+    corrected_uncertainty : ndarray
+        Propagated 1-sigma uncertainty.
+
+    model : ndarray, optional
+        Estimated pickup model.
+
+    diagnostics : dict, optional
+        Pickup-model uncertainty and covariance.
+    """
+
+    # --------------------------------------------------
+    # Prepare input
+    # --------------------------------------------------
+    image = np.asarray(image, dtype=np.float64)
+
+    if hasattr(uncertainty, "array"):
+        uncertainty = uncertainty.array
+
+    uncertainty = np.asarray(
+        uncertainty,
+        dtype=np.float64,
+    )
+
+    if image.ndim != 2:
+        raise ValueError("Input image must be 2D.")
+
+    if image.shape != uncertainty.shape:
+        raise ValueError(
+            "Image and uncertainty shapes must match."
+        )
+
+    if n_mc < 2:
+        raise ValueError("n_mc must be >= 2.")
+
+    # --------------------------------------------------
+    # Identify invalid pixels
+    # --------------------------------------------------
+    invalid = (
+        ~np.isfinite(image)
+        | ~np.isfinite(uncertainty)
+        | (uncertainty <= 0)
+        | (uncertainty >= 1e29)
+    )
+
+    if bpm is not None:
+
+        bpm = np.asarray(bpm, dtype=bool)
+
+        if bpm.shape != image.shape:
+            raise ValueError("BPM shape mismatch.")
+
+        invalid |= bpm
+
+    # Avoid perturbing failed or masked pixels.
+    sigma = np.where(
+        invalid,
+        0.0,
+        uncertainty,
+    )
+
+    # --------------------------------------------------
+    # Common correction parameters
+    # --------------------------------------------------
+    correction_kwargs = dict(
+        axis=axis,
+        method=method,
+        highpass_size=highpass_size,
+        smooth_sigma=smooth_sigma,
+        per_amp=per_amp,
+        nchans=nchans,
+        ref_width=ref_width,
+        bpm=invalid,
+        preserve_level=preserve_level,
+        in_place=False,
+        return_model=True,
+    )
+
+    # --------------------------------------------------
+    # Correct original slope image
+    # --------------------------------------------------
+    corrected, model = correct_slope_pickup1(
+        image,
+        **correction_kwargs,
+    )
+
+    # --------------------------------------------------
+    # Initialize Monte Carlo statistics
+    # --------------------------------------------------
+    rng = np.random.default_rng(seed)
+
+    mean_noise = np.zeros_like(image)
+    mean_model = np.zeros_like(image)
+
+    M2_model = np.zeros_like(image)
+    covariance_sum = np.zeros_like(image)
+
+    # --------------------------------------------------
+    # Monte Carlo uncertainty propagation
+    # --------------------------------------------------
+    for k in range(1, n_mc + 1):
+
+        # Generate independent slope perturbations.
+        noise = rng.normal(
+            loc=0.0,
+            scale=1.0,
+            size=image.shape,
+        ) * sigma
+
+        simulated = image + noise
+
+        # Apply exactly the same pickup correction.
+        _, simulated_model = correct_slope_pickup1(
+            simulated,
+            **correction_kwargs,
+        )
+
+        # Change in the estimated pickup model.
+        delta_model = simulated_model - model
+
+        # ----------------------------------------------
+        # Online variance and covariance accumulation
+        # ----------------------------------------------
+        dx = noise - mean_noise
+        dy = delta_model - mean_model
+
+        mean_noise += dx / k
+        mean_model += dy / k
+
+        M2_model += dy * (
+            delta_model - mean_model
+        )
+
+        covariance_sum += dx * (
+            delta_model - mean_model
+        )
+
+    # --------------------------------------------------
+    # Pickup model variance and covariance
+    # --------------------------------------------------
+    model_variance = M2_model / (n_mc - 1)
+
+    model_variance = np.maximum(
+        model_variance,
+        0.0,
+    )
+
+    covariance = covariance_sum / (n_mc - 1)
+
+    # Enforce the physical covariance bound.
+    covariance_limit = (
+        sigma * np.sqrt(model_variance)
+    )
+
+    covariance = np.clip(
+        covariance,
+        -covariance_limit,
+        covariance_limit,
+    )
+
+    # --------------------------------------------------
+    # Propagate uncertainty through subtraction
+    #
+    # Var(S - P) = Var(S) + Var(P) - 2 Cov(S, P)
+    # --------------------------------------------------
+    corrected_variance = (
+        sigma**2
+        + model_variance
+        - 2.0 * covariance
+    )
+
+    corrected_variance = np.maximum(
+        corrected_variance,
+        0.0,
+    )
+
+    corrected_uncertainty = np.sqrt(
+        corrected_variance
+    )
+
+    # --------------------------------------------------
+    # Preserve invalid pixels and uncertainty sentinels
+    # --------------------------------------------------
+    corrected[invalid] = image[invalid]
+
+    corrected_uncertainty[invalid] = (
+        uncertainty[invalid]
+    )
+
+    # --------------------------------------------------
+    # Optional diagnostics
+    # --------------------------------------------------
+    if return_diagnostics:
+
+        diagnostics = {
+            "model_uncertainty":
+                np.sqrt(model_variance),
+
+            "model_variance":
+                model_variance,
+
+            "covariance":
+                covariance,
+
+            "input_variance":
+                sigma**2,
+
+            "corrected_variance":
+                corrected_uncertainty**2,
+
+            "invalid_mask":
+                invalid,
+
+            "n_mc":
+                n_mc,
+        }
+
+        if return_model:
+            return (
+                corrected,
+                corrected_uncertainty,
+                model,
+                diagnostics,
+            )
+
+        return (
+            corrected,
+            corrected_uncertainty,
+            diagnostics,
+        )
+
+    if return_model:
+        return corrected, corrected_uncertainty, model
+
+    return corrected, corrected_uncertainty
