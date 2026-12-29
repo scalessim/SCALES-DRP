@@ -134,7 +134,7 @@ class CalibPostProcessSA(BasePrimitive):
                         gain = self.context.gain_ifs_slow
                         sat_map_file = self.context.sat_map_ifs_slow
 
-                if camera=='IM':
+                elif camera=='IM':
                     bpm = self.context.bpm_img
                     master_bpm = fits.getdata(calib_dir+bpm)
                     if mclock == '9.0 MHz':
@@ -266,6 +266,9 @@ class CalibPostProcessSA(BasePrimitive):
                     show=False)
 
                 plt.close(diagnostics["figure"])
+                
+                else:
+                    raise ValueError(f"Unsupported CAMERA for saturation map creation: {camera}")
         #--------------------------------------------------------------------------
         if create_sat:
             saturation_files = scbasic.validate_saturation_inputs(
@@ -348,7 +351,7 @@ class CalibPostProcessSA(BasePrimitive):
                     if mclock == '20.0 MHz':
                         sat_filename=self.context.sat_map_ifs_slow
 
-                if camera=='IM':
+                elif camera=='IM':
                     if mclock == '9.0 MHz':
                         sat_filename=self.context.sat_map_img_fast0p6
                     if mclock == '5.0 MHz':
@@ -388,15 +391,17 @@ class CalibPostProcessSA(BasePrimitive):
                         plot_dir,f"{os.path.splitext(sat_filename)[0]}_diagnostics.png"))
                 plt.close(fig)
                 self.logger.info(f"Saturation calibration map written to {sat_output_path}")
-
+            else:
+                raise ValueError(f"Unsupported CAMERA for saturation map creation: {camera}")
         #-------------------------------------------------------------------------------------------
         if create_bpm:
-
+            mclock_input = sat_filename=self.context.mclock
             bpm_groups = scbasic.validate_bpm_inputs(
                 proctab=proctab,
                 output_dir=output_dir,
                 min_darks=self.config.instrument.bpm_min_darks,
-                min_flats=self.config.instrument.bpm_min_flats)
+                min_flats=self.config.instrument.bpm_min_flats,
+                mclock_input=mclock_input)
 
             for group in bpm_groups:
                 camera = group["params"]["camera"]
@@ -458,31 +463,72 @@ class CalibPostProcessSA(BasePrimitive):
                 self.logger.info(f"DARK stack shape: {bpm_dark.shape}")
                 self.logger.info(f"FLAT stack shape: {bpm_flat.shape}")
 
-            if camera == "IFS":
-                self.logger.info("Started Creating IFS bad pixel map")
+                if camera == "IFS":
+                    self.logger.info("Started Creating IFS bad pixel map")
+                    bpm_output_path = os.path.join(calib_dir,self.config.instrument.bpm_ifs)
+                    rmat_output_path = os.path.join(calib_dir,self.config.instrument.bpmat_ifs)
 
-                dark_params = dict(
-                    spatial_sigma_thresh=self.config.instrument.ifs_dark_spatial_sigma_thresh,
-                    spatial_kernel_size=self.config.instrument.ifs_dark_spatial_kernel_size,
-                    min_frames_bad_spatial=self.config.instrument.ifs_dark_min_frames_bad_spatial,
-                    normalize_flats=False,
-                    row_correction=False,
-                    row_suppression_fraction=0.20,
-                    dark_hot_sigma=self.config.instrument.ifs_dark_hot_sigma,
-                    dark_cold_sigma=self.config.instrument.ifs_dark_cold_sigma,
-                    temporal_sigma_thresh=self.config.instrument.ifs_dark_temporal_sigma_thresh)
+                    dark_params = dict(
+                        spatial_sigma_thresh=self.config.instrument.ifs_dark_spatial_sigma_thresh,
+                        spatial_kernel_size=self.config.instrument.ifs_dark_spatial_kernel_size,
+                        min_frames_bad_spatial=self.config.instrument.ifs_dark_min_frames_bad_spatial,
+                        normalize_flats=False,
+                        row_correction=False,
+                        row_suppression_fraction=0.20,
+                        dark_hot_sigma=self.config.instrument.ifs_dark_hot_sigma,
+                        dark_cold_sigma=self.config.instrument.ifs_dark_cold_sigma,
+                        temporal_sigma_thresh=self.config.instrument.ifs_dark_temporal_sigma_thresh)
 
-                flat_params = dict(
-                    temporal_sigma_thresh=self.config.instrument.ifs_flat_temporal_sigma_thresh,
-                    spatial_sigma_thresh=self.config.instrument.ifs_flat_spatial_sigma_thresh,
-                    spatial_kernel_size=self.config.instrument.ifs_flat_spatial_kernel_size,
-                    min_frames_bad_spatial=self.config.instrument.ifs_flat_min_frames_bad_spatial,
-                    normalize_flats=self.config.instrument.ifs_normalize_flats,
-                    flat_norm_kernel_size=self.config.instrument.ifs_flat_norm_kernel_size,
-                    row_correction=False,
-                    row_suppression_fraction=0.20,
-                    flat_low_response_thresh=self.config.instrument.ifs_flat_low_response_thresh,
-                    flat_high_response_thresh=self.config.instrument.ifs_flat_high_response_thresh)
+                    flat_params = dict(
+                        temporal_sigma_thresh=self.config.instrument.ifs_flat_temporal_sigma_thresh,
+                        spatial_sigma_thresh=self.config.instrument.ifs_flat_spatial_sigma_thresh,
+                        spatial_kernel_size=self.config.instrument.ifs_flat_spatial_kernel_size,
+                        min_frames_bad_spatial=self.config.instrument.ifs_flat_min_frames_bad_spatial,
+                        normalize_flats=self.config.instrument.ifs_normalize_flats,
+                        flat_norm_kernel_size=self.config.instrument.ifs_flat_norm_kernel_size,
+                        row_correction=False,
+                        row_suppression_fraction=0.20,
+                        flat_low_response_thresh=self.config.instrument.ifs_flat_low_response_thresh,
+                        flat_high_response_thresh=self.config.instrument.ifs_flat_high_response_thresh)
+
+
+                elif camera == "IM":
+                    self.logger.info("Started Creating Imager bad pixel map")
+                    bpm_output_path = os.path.join(calib_dir,self.config.instrument.bpm_img)
+                    rmat_output_path = os.path.join(calib_dir,self.config.instrument.bpmat_img)
+
+                    dark_params = dict(
+                        spatial_sigma_thresh=self.config.instrument.im_dark_spatial_sigma_thresh,
+                        spatial_kernel_size=self.config.instrument.im_dark_spatial_kernel_size,
+                        min_frames_bad_spatial=self.config.instrument.im_dark_min_frames_bad_spatial,
+                        normalize_flats=False,
+                        row_correction=self.config.instrument.im_dark_row_correction,
+                        row_suppression_fraction=self.config.instrument.im_dark_row_suppression_fraction,
+                        dark_hot_sigma=self.config.instrument.im_dark_hot_sigma,
+                        dark_cold_sigma=self.config.instrument.im_dark_cold_sigma,
+                        temporal_sigma_thresh=self.config.instrument.im_dark_temporal_sigma_thresh,
+                        # Directional crosshatching verification
+                        directional_correction=True,
+                        directional_kernel_size=31,
+                        directional_sigma_thresh=2.0,
+                        directional_min_structure_fraction=0.70,
+                        directional_min_valid_fraction=0.50,
+                        directional_apply_to_hot=False,
+                        directional_nchans=4)
+
+                    flat_params = dict(
+                        temporal_sigma_thresh=self.config.instrument.im_flat_temporal_sigma_thresh,
+                        spatial_sigma_thresh=self.config.instrument.im_flat_spatial_sigma_thresh,
+                        spatial_kernel_size=self.config.instrument.im_flat_spatial_kernel_size,
+                        min_frames_bad_spatial=self.config.instrument.im_flat_min_frames_bad_spatial,
+                        normalize_flats=self.config.instrument.im_normalize_flats,
+                        flat_norm_kernel_size=self.config.instrument.im_flat_norm_kernel_size,
+                        row_correction=self.config.instrument.im_flat_row_correction,
+                        row_suppression_fraction=self.config.instrument.im_flat_row_suppression_fraction,
+                        flat_low_response_thresh=self.config.instrument.im_flat_low_response_thresh,
+                        flat_high_response_thresh=self.config.instrument.im_flat_high_response_thresh,
+                        directional_correction=False)
+
 
                 dark_failed_mask = bpm_create.identify_failed_ramp_fits(
                     bpm_dark,
@@ -552,6 +598,26 @@ class CalibPostProcessSA(BasePrimitive):
                     dark_params=dark_params,
                     flat_params=flat_params)
 
+                #bpm_create.save_category_maps(
+                    #    output_dir=os.path.join(
+                    #        self.config.instrument.plot_directory,
+                    #        "bpm_directional_diagnostics",),
+                    #    prefix=f"bpm_{camera}",
+                    #    masks=dark_masks,
+                    #    dq_map=dark_dq,
+                    #    final_bpm=dark_bpm,
+                    #    products=dark_products,)
+
+                    #bpm_create.save_category_maps(
+                    #    output_dir=os.path.join(
+                    #        self.config.instrument.plot_directory,
+                    #        "bpm_directional_diagnostics",),
+                    #    prefix=f"bpm_{camera}_flat",
+                    #    masks=flat_masks,
+                    #    dq_map=flat_dq,
+                    #    final_bpm=flat_bpm,
+                    #    products=flat_products,)
+
                 bpm_header["NBADPIX"] = (int(np.count_nonzero(combined_bpm)),
                     "Total flagged pixels including reference pixels")
                 bpm_header["BADFRAC"] = (float(np.mean(combined_bpm)),
@@ -564,8 +630,7 @@ class CalibPostProcessSA(BasePrimitive):
                     "Fraction of flagged science pixels")
                 bpm_header["SCIBPCT"] = (float(100.0 * n_combined / n_science),
                     "Percentage of flagged science pixels")
-
-                bpm_output_path = os.path.join(calib_dir,self.config.instrument.bpm_ifs)
+                    
                 fits.HDUList([
                     fits.PrimaryHDU(
                         data=combined_bpm.astype(np.uint16),
@@ -573,8 +638,6 @@ class CalibPostProcessSA(BasePrimitive):
                     fits.ImageHDU(
                         data=combined_dq.astype(np.uint16),
                         name="DQ"),]).writeto(bpm_output_path,overwrite=True)
-
-                rmat_output_path = os.path.join(calib_dir,self.config.instrument.bpmat_ifs)
                 rmat = bpm_create.bpm_correction(combined_bpm)
                 sparse.save_npz(rmat_output_path,rmat)
 
@@ -597,162 +660,9 @@ class CalibPostProcessSA(BasePrimitive):
                 self.logger.info(f"BPM diagnostics saved: {diagnostics['png_path']}")
                 plt.close(diagnostics["figure"])
                 plt.close(diagnostics["map_figure"])
-                self.logger.info(f"Finished Creating IFS bad pixel map: "f"{bpm_output_path}")
-
-            if camera == "IM":
-                self.logger.info("Started Creating Imager bad pixel map")
-
-                dark_params = dict(
-                    spatial_sigma_thresh=self.config.instrument.im_dark_spatial_sigma_thresh,
-                    spatial_kernel_size=self.config.instrument.im_dark_spatial_kernel_size,
-                    min_frames_bad_spatial=self.config.instrument.im_dark_min_frames_bad_spatial,
-                    normalize_flats=False,
-                    row_correction=self.config.instrument.im_dark_row_correction,
-                    row_suppression_fraction=self.config.instrument.im_dark_row_suppression_fraction,
-                    dark_hot_sigma=self.config.instrument.im_dark_hot_sigma,
-                    dark_cold_sigma=self.config.instrument.im_dark_cold_sigma,
-                    temporal_sigma_thresh=self.config.instrument.im_dark_temporal_sigma_thresh,
-                    # Directional crosshatching verification
-                    directional_correction=True,
-                    directional_kernel_size=31,
-                    directional_sigma_thresh=2.0,
-                    directional_min_structure_fraction=0.70,
-                    directional_min_valid_fraction=0.50,
-                    directional_apply_to_hot=False,
-                    directional_nchans=4)
-
-                flat_params = dict(
-                    temporal_sigma_thresh=self.config.instrument.im_flat_temporal_sigma_thresh,
-                    spatial_sigma_thresh=self.config.instrument.im_flat_spatial_sigma_thresh,
-                    spatial_kernel_size=self.config.instrument.im_flat_spatial_kernel_size,
-                    min_frames_bad_spatial=self.config.instrument.im_flat_min_frames_bad_spatial,
-                    normalize_flats=self.config.instrument.im_normalize_flats,
-                    flat_norm_kernel_size=self.config.instrument.im_flat_norm_kernel_size,
-                    row_correction=self.config.instrument.im_flat_row_correction,
-                    row_suppression_fraction=self.config.instrument.im_flat_row_suppression_fraction,
-                    flat_low_response_thresh=self.config.instrument.im_flat_low_response_thresh,
-                    flat_high_response_thresh=self.config.instrument.im_flat_high_response_thresh,
-                    directional_correction=False)
-
-
-                dark_failed_mask = bpm_create.identify_failed_ramp_fits(
-                    bpm_dark,
-                    bpm_dark_uncert,
-                    bpm_dark_chisq)
-
-                flat_failed_mask = bpm_create.identify_failed_ramp_fits(
-                    bpm_flat,
-                    bpm_flat_uncert,
-                    bpm_flat_chisq)
-
-                dark_bpm, dark_dq, dark_masks, dark_products = (
-                    bpm_create.generate_bpm(
-                        bpm_dark,
-                        stack_name="Dark Stack",
-                        mode="dark",
-                        failed_fit_mask=dark_failed_mask,
-                        min_valid_frames=3,
-                        **dark_params))
-
-                flat_bpm, flat_dq, flat_masks, flat_products = (
-                    bpm_create.generate_bpm(
-                        bpm_flat,
-                        stack_name="Flat Stack",
-                        mode="flat",
-                        failed_fit_mask=flat_failed_mask,
-                        min_valid_frames=3,
-                        **flat_params))
-
-                combined_dq = dark_dq | flat_dq
-                combined_bpm = dark_bpm | flat_bpm
-                bpm_header = bpm_create.create_bpm_header(
-                    camera=camera,
-                    mclock=mclock,
-                    dark_files=dark_files,
-                    flat_files=flat_files,
-                    dark_params=dark_params,
-                    flat_params=flat_params)
-                
-                #bpm_create.save_category_maps(
-                #    output_dir=os.path.join(
-                #        self.config.instrument.plot_directory,
-                #        "bpm_directional_diagnostics",),
-                #    prefix=f"bpm_{camera}",
-                #    masks=dark_masks,
-                #    dq_map=dark_dq,
-                #    final_bpm=dark_bpm,
-                #    products=dark_products,)
-
-                #bpm_create.save_category_maps(
-                #    output_dir=os.path.join(
-                #        self.config.instrument.plot_directory,
-                #        "bpm_directional_diagnostics",),
-                #    prefix=f"bpm_{camera}_flat",
-                #    masks=flat_masks,
-                #    dq_map=flat_dq,
-                #    final_bpm=flat_bpm,
-                #    products=flat_products,)
-
-                science_mask = (dark_masks["science_pixel"]& flat_masks["science_pixel"])
-                n_science = np.count_nonzero(science_mask)
-                n_dark = np.count_nonzero(dark_bpm & science_mask)
-                n_flat = np.count_nonzero(flat_bpm & science_mask)
-                n_combined = np.count_nonzero(combined_bpm & science_mask)
-                self.logger.info(
-                    f"Dark BPM pixels: {n_dark:,} "
-                    f"({100.0 * n_dark / n_science:.4f}%)")
-                self.logger.info(
-                    f"Flat BPM pixels: {n_flat:,} "
-                    f"({100.0 * n_flat / n_science:.4f}%)")
-                self.logger.info(
-                    f"Combined BPM pixels: {n_combined:,} "
-                    f"({100.0 * n_combined / n_science:.4f}%)")
-
-                bpm_header["NBADPIX"] = (int(np.count_nonzero(combined_bpm)),
-                    "Total flagged pixels including reference pixels")
-                bpm_header["BADFRAC"] = (float(np.mean(combined_bpm)),
-                    "Flagged fraction including reference pixels")
-                bpm_header["NSCIPIX"] = (int(n_science),
-                    "Number of science pixels")
-                bpm_header["NSCIBAD"] = (int(n_combined),
-                    "Number of flagged science pixels")
-                bpm_header["SCIBFRAC"] = (float(n_combined / n_science),
-                    "Fraction of flagged science pixels")
-                bpm_header["SCIBPCT"] = (float(100.0 * n_combined / n_science),
-                    "Percentage of flagged science pixels")
-                
-                bpm_output_path = os.path.join(calib_dir,self.config.instrument.bpm_img)
-                fits.HDUList([
-                    fits.PrimaryHDU(
-                        data=combined_bpm.astype(np.uint16),
-                        header=bpm_header),
-                    fits.ImageHDU(
-                        data=combined_dq.astype(np.uint16),
-                        name="DQ"),]).writeto(bpm_output_path,overwrite=True)
-
-                rmat_output_path = os.path.join(calib_dir,self.config.instrument.bpmat_img)
-                rmat = bpm_create.bpm_correction(combined_bpm)
-                sparse.save_npz(rmat_output_path,rmat)
-                os.makedirs(plot_dir, exist_ok=True)
-                diagnostics = bpm_create.plot_bpm_diagnostics(
-                    dark_products=dark_products,
-                    flat_products=flat_products,
-                    dark_masks=dark_masks,
-                    flat_masks=flat_masks,
-                    output_dir=plot_dir,
-                    prefix=f"bpm_{camera}_{mclock}",
-                    flat_low_response_thresh=flat_params["flat_low_response_thresh"],
-                    flat_high_response_thresh=flat_params["flat_high_response_thresh"],
-                    dark_min_frames_bad_spatial=dark_params["min_frames_bad_spatial"],
-                    flat_min_frames_bad_spatial=flat_params["min_frames_bad_spatial"],
-                    dark_spatial_sigma_thresh=dark_params["spatial_sigma_thresh"],
-                    flat_spatial_sigma_thresh=flat_params["spatial_sigma_thresh"],
-                    map_dpi=320,
-                    save_pdf=False)
-                self.logger.info(f"BPM diagnostics saved: {diagnostics['png_path']}")
-                plt.close(diagnostics["figure"])
-                plt.close(diagnostics["map_figure"])
-                self.logger.info(f"Finished Creating Im bad pixel map: "f"{bpm_output_path}")
+                self.logger.info(f"Finished Creating bad pixel map: "f"{bpm_output_path}")
+            else:
+                raise ValueError(f"Unsupported CAMERA for BPM creation: {camera}")
         #---------------------------------------------------------------------------------------------
         if create_readnoise:
 
