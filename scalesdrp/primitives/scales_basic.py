@@ -25,6 +25,10 @@ import matplotlib.pyplot as plt
 from scipy.optimize import leastsq
 import time
 import logging
+from pathlib import Path
+from matplotlib.colors import BoundaryNorm, ListedColormap
+from matplotlib.cm import ScalarMappable
+import warnings
 from scipy.signal import savgol_filter
 from scipy.ndimage import convolve, median_filter
 from scipy.interpolate import griddata
@@ -8396,3 +8400,521 @@ def plot_extracted_cube_diagnostic(
     return fig, axes, info
 
 
+def plot_l1_diagnostics(
+    slope=None,
+    uncertainty=None,
+    chisq=None,
+    dq=None,
+    *,
+    output_dir="L1_diagnostics",
+    filename="l1_diagnostics.png",
+    title=None,
+    unit="DN/s",
+    percentiles=(1, 99),
+    exclude_reference_pixels=True,
+    reference_width=4,
+    uncertainty_max=1e6,
+    dof=None,
+    chisq_is_reduced=False,
+    dq_marker_size=2.0,
+    dpi=300,
+    show=False,
+    show_statistics=False,
+    verbose=True,
+):
+    """Plot available L1 detector maps directly from arrays (no FITS I/O).
+
+    Each of slope, uncertainty, chisq and dq may be a 2D array or None.
+    An uncertainty object exposing .array is also accepted; its values
+    must represent standard deviations, not variances. DQ must contain
+    nonnegative integer bit flags. At least one map must be supplied.
+    All supplied detector maps must have the same shape.
+
+    dof is a scalar or 2D array giving actual fit degrees of freedom.
+    Raw chi-square is divided by DOF only for finite, positive DOF.
+    Set chisq_is_reduced=True if chisq has already been normalized.
+    If DOF is unavailable, raw chi-square is explicitly labelled.
+    A nonpositive per-pixel DOF invalidates only the reduced-chi-square
+    panel, not the slope. Reference pixels and failed-fit sentinels
+    are excluded from continuous-image statistics; DQ shows all active
+    pixels, including those excluded from the continuous maps.
+
+    Returns (fig, axes, results). axes is a 2D array whose shape depends
+    on the number of supplied maps. results contains input maps,
+    diagnostics, statistics, and output_path. Missing maps/associated
+    statistics are None. The caller owns the figure and should close it
+    after use. Input arrays are not modified.
+    """
+    import warnings
+    from pathlib import Path
+
+    import matplotlib.pyplot as plt
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+    import numpy as np
+
+    if len(percentiles) != 2 or not 0 <= percentiles[0] < percentiles[1] <= 100:
+        raise ValueError("Invalid percentile limits.")
+    if not isinstance(reference_width, (int, np.integer)) or reference_width < 0:
+        raise ValueError("reference_width must be a nonnegative integer.")
+    if uncertainty_max is not None and (
+        not np.isfinite(uncertainty_max) or uncertainty_max <= 0
+    ):
+        raise ValueError("uncertainty_max must be positive or None.")
+    if not np.isfinite(dq_marker_size) or dq_marker_size <= 0:
+        raise ValueError("dq_marker_size must be positive.")
+    if not np.isfinite(dpi) or dpi <= 0:
+        raise ValueError("dpi must be positive.")
+
+    def float_map(value):
+        if value is None:
+            return None
+        return np.asarray(value, dtype=np.float64)
+
+    if uncertainty is not None and hasattr(uncertainty, "array"):
+        uncertainty_kind = getattr(uncertainty, "uncertainty_type", "std")
+        if uncertainty_kind != "std":
+            raise ValueError("uncertainty must be a standard deviation, not a variance.")
+        uncertainty = uncertainty.array
+
+    slope = float_map(slope)
+    uncertainty = float_map(uncertainty)
+    chisq = float_map(chisq)
+    if dq is not None:
+        dq = np.asarray(dq)
+        if not np.issubdtype(dq.dtype, np.integer) and dq.dtype != np.bool_:
+            raise ValueError("DQ must contain integer bit flags.")
+        if np.any(dq < 0) or np.any(dq > np.iinfo(np.uint32).max):
+            raise ValueError("DQ flags are outside the uint32 range.")
+        dq = dq.astype(np.uint32, copy=False)
+
+    supplied = [
+        (name, data) for name, data in [
+            ("slope", slope), ("uncertainty", uncertainty),
+            ("chisq", chisq), ("dq", dq),
+        ] if data is not None
+    ]
+    if not supplied:
+        raise ValueError("Provide at least one detector map.")
+    shape = supplied[0][1].shape
+    if len(shape) != 2 or min(shape) == 0:
+        raise ValueError("Detector maps must be nonempty 2D arrays.")
+    for name, data in supplied:
+        if data.shape != shape:
+            raise ValueError(f"{name} shape {data.shape} does not match {shape}.")
+    ny, nx = shape
+
+    active = np.ones(shape, dtype=bool)
+    if exclude_reference_pixels and reference_width:
+        b = reference_width
+        if 2 * b >= min(shape):
+            raise ValueError("Reference border leaves no active detector pixels.")
+        active[:b, :] = False
+        active[-b:, :] = False
+        active[:, :b] = False
+        active[:, -b:] = False
+    n_active = int(active.sum())
+
+    # Use only available diagnostics to identify invalid fits.
+    # A zero slope alone is not evidence of a failed fit.
+    continuous_available = any(x is not None for x in (slope, uncertainty, chisq))
+    failed = np.zeros(shape, dtype=bool)
+    if slope is not None:
+        failed |= ~np.isfinite(slope)
+    if uncertainty is not None:
+        failed |= (
+            ~np.isfinite(uncertainty)
+            | (uncertainty <= 0)
+            | (uncertainty >= 1e29)
+        )
+    if chisq is not None:
+        failed |= ~np.isfinite(chisq) | (chisq < 0)
+
+    valid = active & ~failed
+    extreme = np.zeros(shape, dtype=bool)
+    if uncertainty is not None and uncertainty_max is not None:
+        extreme = active & np.isfinite(uncertainty) & (uncertainty >= uncertainty_max)
+    additional = valid & extreme
+    plot_valid = valid & ~extreme
+
+    # Reduced chi-square is computed only when the normalization is known.
+    fit_dof = None
+    reduced_chisq = None
+    chi_data = chisq
+    chi_kind = "missing" if chisq is None else "raw"
+    chi_title = r"Reduced chi-square ($\chi^2$)"
+    chi_unit = r"$\chi^2$"
+    if chisq is not None:
+        if chisq_is_reduced:
+            reduced_chisq = chisq.copy()
+            reduced_chisq[~np.isfinite(reduced_chisq) | (reduced_chisq < 0)] = np.nan
+        elif dof is not None:
+            fit_dof = np.asarray(dof, dtype=np.float64)
+            if fit_dof.ndim == 0:
+                if not np.isfinite(fit_dof) or fit_dof <= 0:
+                    raise ValueError("Scalar DOF must be finite and positive.")
+            elif fit_dof.shape != shape:
+                raise ValueError("DOF map shape must match the detector maps.")
+            reduced_chisq = np.full(shape, np.nan, dtype=np.float64)
+            np.divide(
+                chisq, fit_dof, out=reduced_chisq,
+                where=np.isfinite(chisq) & (chisq >= 0)
+                & np.isfinite(fit_dof) & (fit_dof > 0),
+            )
+        else:
+            warnings.warn(
+                "DOF is unavailable: plotting raw chi-square, not reduced chi-square.",
+                RuntimeWarning, stacklevel=2,
+            )
+        if reduced_chisq is not None:
+            chi_data = reduced_chisq
+            chi_kind = "reduced"
+            chi_title = r"Reduced chi-square ($\chi^2_\nu$)"
+            chi_unit = r"$\chi^2_\nu$"
+
+    def statistics(data):
+        if data is None:
+            return None
+        values = data[plot_valid & np.isfinite(data)]
+        keys = ("median", "mean", "std", "robust_std", "mad",
+                "p16", "p84", "minimum", "maximum")
+        if not values.size:
+            return {"n_pixels": 0, **{key: np.nan for key in keys}}
+        median = np.median(values)
+        mad = np.median(np.abs(values - median))
+        p16, p84 = np.percentile(values, [16, 84])
+        return {
+            "n_pixels": int(values.size), "median": float(median),
+            "mean": float(np.mean(values)), "std": float(np.std(values)),
+            "robust_std": float(1.4826 * mad), "mad": float(mad),
+            "p16": float(p16), "p84": float(p84),
+            "minimum": float(values.min()), "maximum": float(values.max()),
+        }
+
+    slope_stats = statistics(slope)
+    uncertainty_stats = statistics(uncertainty)
+    chisq_stats = statistics(chi_data)
+    raw_chisq_stats = None if chisq_is_reduced else statistics(chisq)
+    reduced_chisq_stats = statistics(reduced_chisq)
+
+    n_failed = int(np.count_nonzero(active & failed)) if continuous_available else None
+    n_valid = int(valid.sum()) if continuous_available else None
+    n_plot_valid = int(plot_valid.sum()) if continuous_available else None
+    n_excluded = n_active - n_plot_valid if continuous_available else None
+    n_extreme = int(extreme.sum()) if uncertainty is not None else None
+    n_additional = int(additional.sum()) if uncertainty is not None else None
+
+    def percent(n):
+        return None if n is None else 100.0 * n / n_active
+
+    # Preserve existing SCALES DQ interpretation and fixed colors.
+    dq_bits = {
+        "Master bad pixel": 1, "Saturation": 2,
+        "Neighbor saturation": 4, "Invalid saturation map": 8,
+    }
+    dq_colors = {
+        0: "#D9D9D9", 1: "#FF7F0E", 2: "#2CA02C", 3: "#D62728",
+        4: "#9467BD", 5: "#E377C2", 6: "#1F77B4", 7: "#8C564B",
+        8: "#17BECF", 9: "#BCBD22", 10: "#393B79", 11: "#637939",
+        12: "#8C6D31", 13: "#843C39", 14: "#7B4173", 15: "#000000",
+    }
+    dq_statistics = dq_bit_statistics = None
+    flagged_fraction = None
+    saturated_fraction = bpm_fraction = neighbor_fraction = None
+    n_flagged = None
+    if dq is not None:
+        dq_statistics = {}
+        for flag in np.unique(dq[active]):
+            count = int(np.count_nonzero(active & (dq == flag)))
+            dq_statistics[int(flag)] = {"count": count, "fraction_percent": percent(count)}
+        dq_bit_statistics = {}
+        for name, bit in dq_bits.items():
+            count = int(np.count_nonzero(active & ((dq & bit) != 0)))
+            dq_bit_statistics[name] = {
+                "bit": bit, "count": count, "fraction_percent": percent(count),
+            }
+        n_flagged = int(np.count_nonzero(active & (dq != 0)))
+        flagged_fraction = percent(n_flagged)
+        saturated_fraction = dq_bit_statistics["Saturation"]["fraction_percent"]
+        bpm_fraction = dq_bit_statistics["Master bad pixel"]["fraction_percent"]
+        neighbor_fraction = dq_bit_statistics["Neighbor saturation"]["fraction_percent"]
+
+    # Only allocate panels for supplied arrays.
+    panels = []
+    if slope is not None:
+        panels.append(("Slope image", slope, f"Slope ({unit})", "viridis", slope_stats))
+    if uncertainty is not None:
+        panels.append(("Slope uncertainty", uncertainty, f"Uncertainty ({unit})",
+                       "magma", uncertainty_stats))
+    if chisq is not None:
+        panels.append((chi_title, chi_data, chi_unit, "inferno", chisq_stats))
+    if dq is not None:
+        panels.append(("Data quality flags", dq, "DQ flag value", None, None))
+
+    n_panels = len(panels)
+    ncols = 1 if n_panels == 1 else 2
+    nrows = (n_panels + ncols - 1) // ncols
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(7.5 * ncols, 6.5 * nrows),
+        squeeze=False, constrained_layout=True,
+    )
+    if title:
+        fig.suptitle(title, fontsize=16, fontweight="bold")
+
+    def annotate(ax, message):
+        ax.text(
+            0.03, 0.97, message, transform=ax.transAxes, va="top", fontsize=10,
+            bbox=dict(facecolor="white", edgecolor="none", alpha=0.88),
+        )
+
+    def draw_dq(ax):
+        # Gray background for science region; white reference border.
+        ax.imshow(active, cmap=ListedColormap(["white", dq_colors[0]]),
+                  origin="lower", interpolation="nearest", vmin=0, vmax=1)
+        flags = np.array(sorted(dq_statistics), dtype=np.uint32)
+        cmap = ListedColormap([dq_colors.get(int(flag), "#555555") for flag in flags])
+        norm = BoundaryNorm(np.arange(len(flags) + 1) - 0.5, cmap.N)
+        flagged = active & (dq != 0)
+        yy, xx = np.nonzero(flagged)
+        ax.scatter(
+            xx, yy, c=np.searchsorted(flags, dq[flagged]),
+            s=dq_marker_size, marker="o", cmap=cmap, norm=norm,
+            linewidths=0, rasterized=True,
+        )
+        mappable = ScalarMappable(norm=norm, cmap=cmap)
+        mappable.set_array([])
+        cbar = fig.colorbar(mappable, ax=ax, ticks=np.arange(len(flags)),
+                            fraction=0.046, pad=0.04)
+        cbar.set_ticklabels([str(int(flag)) for flag in flags])
+        cbar.set_label("DQ flag value", fontsize=12)
+        message = (
+            f"DQ flagged: {flagged_fraction:.3f}%\n"
+            f"Master BPM: {bpm_fraction:.3f}%\n"
+            f"Saturated: {saturated_fraction:.3f}%\n"
+            f"Neighbor saturation: {neighbor_fraction:.3f}%"
+        )
+        if n_failed is not None:
+            message += f"\nFailed/invalid (available tests): {percent(n_failed):.3f}%"
+        annotate(ax, message)
+
+    try:
+        for i, (panel_title, data, label, cmap_name, stats) in enumerate(panels):
+            ax = axes.flat[i]
+            ax.set_title(f"({chr(97 + i)}) {panel_title}", fontsize=14)
+            if cmap_name is None:
+                draw_dq(ax)
+            else:
+                mask = plot_valid & np.isfinite(data)
+                values = data[mask]
+                if values.size:
+                    vmin, vmax = np.percentile(values, percentiles)
+                    if vmin == vmax:
+                        padding = max(abs(vmin) * 0.01, 1e-8)
+                        vmin, vmax = vmin - padding, vmax + padding
+                else:
+                    vmin, vmax = 0.0, 1.0
+                cmap = plt.get_cmap(cmap_name).copy()
+                cmap.set_bad("lightgray")
+                im = ax.imshow(
+                    np.ma.masked_where(~mask, data), origin="lower",
+                    interpolation="nearest", cmap=cmap, vmin=vmin, vmax=vmax,
+                )
+                cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04,
+                                    extend="both")
+                cbar.set_label(label, fontsize=12)
+                if not values.size:
+                    ax.text(0.5, 0.5, "No valid pixels", transform=ax.transAxes,
+                            ha="center", va="center")
+                elif show_statistics:
+                    annotate(ax, f"Median = {stats['median']:.4g}\n"
+                                 f"Robust std = {stats['robust_std']:.4g}")
+            ax.set_xlabel("Detector column (x)", fontsize=12)
+            ax.set_ylabel("Detector row (y)", fontsize=12)
+            ax.set_xlim(-0.5, nx - 0.5)
+            ax.set_ylim(-0.5, ny - 0.5)
+            ax.set_aspect("equal")
+            ax.tick_params(labelsize=11)
+
+        for ax in list(axes.flat)[n_panels:]:
+            ax.set_visible(False)
+
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = output_dir / (filename or "l1_diagnostics.png")
+        fig.savefig(output_path, dpi=dpi, bbox_inches="tight", facecolor="white")
+
+        if verbose:
+            print("\n===== L1 DETECTOR DIAGNOSTICS =====")
+            print(f"Detector shape: {shape}; science pixels: {n_active:,}")
+            if n_failed is not None:
+                print(f"Failed/invalid (available tests): {n_failed:,} ({percent(n_failed):.4f}%)")
+            if n_flagged is not None:
+                print(f"DQ flagged: {n_flagged:,} ({flagged_fraction:.4f}%)")
+                for name, info in dq_bit_statistics.items():
+                    print(f"  {name}: {info['count']:,} ({info['fraction_percent']:.4f}%)")
+            for name, data in (("Slope", slope_stats), ("Uncertainty", uncertainty_stats),
+                               (f"{chi_kind} chi-square", chisq_stats)):
+                if data is not None:
+                    print(f"{name}: N={data['n_pixels']:,}, median={data['median']:.6g}, "
+                          f"robust std={data['robust_std']:.6g}")
+            print(f"Saved figure: {output_path}")
+
+        results = {
+            "slope": slope, "uncertainty": uncertainty, "chisq": chisq, "dq": dq,
+            "reduced_chisq": reduced_chisq, "chisq_kind": chi_kind, "dof": fit_dof,
+            "active_mask": active,
+            "valid_mask": valid if continuous_available else None,
+            "failed_mask": failed if continuous_available else None,
+            "extreme_uncertainty_mask": extreme if uncertainty is not None else None,
+            "additional_outlier_mask": additional if uncertainty is not None else None,
+            "plot_valid_mask": plot_valid if continuous_available else None,
+            "slope_stats": slope_stats, "uncertainty_stats": uncertainty_stats,
+            "chisq_stats": chisq_stats, "raw_chisq_stats": raw_chisq_stats,
+            "reduced_chisq_stats": reduced_chisq_stats,
+            "dq_statistics": dq_statistics, "dq_bit_statistics": dq_bit_statistics,
+            "n_active": n_active, "n_valid": n_valid, "n_failed": n_failed,
+            "n_extreme_uncertainty": n_extreme,
+            "n_additional_outliers": n_additional,
+            "n_excluded": n_excluded, "n_plot_valid": n_plot_valid,
+            "n_flagged": n_flagged,
+            "failed_fraction_percent": percent(n_failed),
+            "flagged_fraction_percent": flagged_fraction,
+            "excluded_fraction_percent": percent(n_excluded),
+            "bpm_fraction_percent": bpm_fraction,
+            "saturated_fraction_percent": saturated_fraction,
+            "neighbor_saturation_fraction_percent": neighbor_fraction,
+            "uncertainty_max": uncertainty_max, "output_path": output_path,
+        }
+        if show:
+            plt.show()
+        return fig, axes, results
+    except Exception:
+        plt.close(fig)
+        raise
+
+def calculate_reduced_chisq(
+    chisq=None,
+    dof=None,
+    failed_mask=None,
+    chi_valid=None,
+):
+    """
+    Calculate the reduced chi-square map from the raw
+    chi-square and actual degrees of freedom.
+
+    Parameters
+    ----------
+    chisq : ndarray or None
+        Raw chi-square map.
+
+    dof : ndarray, scalar or None
+        Actual degrees of freedom for each pixel.
+
+    failed_mask : ndarray or None
+        Boolean mask identifying failed ramp fits.
+
+    chi_valid : ndarray or None
+        Boolean mask identifying valid chi-square estimates.
+
+    Returns
+    -------
+    reduced_chisq : ndarray or None
+        Reduced chi-square map.
+
+        Invalid pixels and pixels with DOF <= 0 are
+        assigned NaN.
+
+        Returns None if chisq or dof is unavailable.
+
+    Notes
+    -----
+    reduced_chisq = chisq / dof
+
+    Input arrays are not modified.
+    """
+
+    import numpy as np
+
+    # --------------------------------------------------
+    # Handle unavailable inputs
+    # --------------------------------------------------
+
+    if chisq is None or dof is None:
+        return None
+
+    chisq = np.asarray(
+        chisq,
+        dtype=np.float64,
+    )
+
+    dof = np.asarray(
+        dof,
+        dtype=np.float64,
+    )
+
+    if chisq.ndim != 2:
+        raise ValueError("CHISQ must be a 2D array.")
+
+    if dof.ndim != 0 and dof.shape != chisq.shape:
+        raise ValueError(
+            f"CHISQ and DOF shape mismatch: "
+            f"{chisq.shape} vs {dof.shape}"
+        )
+
+    # --------------------------------------------------
+    # Identify valid chi-square estimates
+    # --------------------------------------------------
+
+    valid = (
+        np.isfinite(chisq)
+        & np.isfinite(dof)
+        & (chisq >= 0)
+        & (dof > 0)
+    )
+
+    # Exclude failed ramp fits.
+
+    if failed_mask is not None:
+
+        failed_mask = np.asarray(
+            failed_mask,
+            dtype=bool,
+        )
+
+        if failed_mask.shape != chisq.shape:
+            raise ValueError("Failed mask shape mismatch.")
+
+        valid &= ~failed_mask
+
+    # Apply the ramp-fitting chi-square validity mask.
+
+    if chi_valid is not None:
+
+        chi_valid = np.asarray(
+            chi_valid,
+            dtype=bool,
+        )
+
+        if chi_valid.shape != chisq.shape:
+            raise ValueError("Chi-square valid mask shape mismatch.")
+
+        valid &= chi_valid
+
+    # --------------------------------------------------
+    # Calculate reduced chi-square
+    # --------------------------------------------------
+
+    reduced_chisq = np.full(
+        chisq.shape,
+        np.nan,
+        dtype=np.float64,
+    )
+
+    np.divide(
+        chisq,
+        dof,
+        out=reduced_chisq,
+        where=valid,
+    )
+
+    return reduced_chisq
