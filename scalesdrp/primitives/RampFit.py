@@ -252,7 +252,7 @@ class RampFit(BasePrimitive):
                 self.logger.info(f"Ramp fit: OLS fallback for {100 * info.get('ols_frac', np.nan):.3f}% of pixels")
                 self.action.args.ccddata.header.add_history('Ramp fitting completed.')
                 #print('NaNs in the slope data=',np.isnan(final_slope).sum())
-                self.action.args.ccddata.chisq = chisq
+                
 
             fit_info = (
                 getattr(scbasic, "RAMP_FIT_LAST_INFO", None)
@@ -261,7 +261,18 @@ class RampFit(BasePrimitive):
                 fit_info.get("failed_mask")
                 if fit_info is not None else None)
             bpm_diag = None
+
+            reduced_chisq = scbasic.calculate_reduced_chisq(
+                chisq=chisq,
+                dof=fit_info.get("dof"),
+                failed_mask=fit_info.get("failed_mask"),
+                chi_valid=fit_info.get("chi_valid"))
             
+            if chisq is not None:
+                self.action.args.ccddata.chisq = reduced_chisq.astype(np.float32)
+            else:
+                self.action.args.ccddata.chisq = None
+
             if self.config.instrument.apply_bpm == True:
                 self.logger.info("+++++++++++ Bad pixel correction started +++++++++++")
                 final_ramp, final_uncert, bpm_diag = (
@@ -289,14 +300,6 @@ class RampFit(BasePrimitive):
                 self.action.args.ccddata.header['BPMFILE'] = (os.path.basename(bpm),'Bad pixel map used')
                 self.action.args.ccddata.header.add_history('Bad pixel correction applied.')
                 self.logger.info("+++++++++++ Bad pixel correction completed +++++++++++")
-                plot_path = scbasic.plot_bad_pixel_correction_comparison(
-                    slope_before=final_slope,
-                    slope_after=final_ramp,
-                    output_dir=plot_dir,
-                    filename=f"{self.action.args.name}_bpm_comp.png",
-                    title="SCALES — Bad-Pixel Correction",
-                    unit="DN/s",
-                    show=False)
             else:
                 self.logger.info("+++++++++++ Bad pixel correction is turned off +++++++++++")
                 final_ramp = final_slope
@@ -309,6 +312,21 @@ class RampFit(BasePrimitive):
             self.action.args.ccddata.data = final_ramp
             self.action.args.ccddata.uncertainty = final_uncert
 
+            fig, axes, diagnostics = scbasic.plot_l1_diagnostics(
+                slope=self.action.args.ccddata.data,
+                uncertainty=self.action.args.ccddata.uncertainty,
+                chisq=self.action.args.ccddata.chisq,
+                dq=quality_map,
+                output_dir=plot_dir,
+                filename=f"{self.action.args.name}_L1_diagnostics.png",
+                title="SCALES — L1 Detector Diagnostics",
+                unit="DN/s",
+                reference_width=4,
+                uncertainty_max=1e6,
+                dq_marker_size=1.0,
+                dpi=300,
+                show=False,
+                show_statistics=False)
             # L1 ramp-fit QC cards (RQ*, QCFLAG)
             try:
                 rq_cards, rq_failed, rq_warned = qc.ramp_qc(
