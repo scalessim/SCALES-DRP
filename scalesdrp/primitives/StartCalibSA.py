@@ -648,6 +648,12 @@ class StartCalibSA(BasePrimitive):
             if fit_info is not None else None)
         bpm_diag = None
 
+        reduced_chisq = scbasic.calculate_reduced_chisq(
+            chisq=chisq,
+            dof=fit_info.get("dof"),
+            failed_mask=fit_info.get("failed_mask"),
+            chi_valid=fit_info.get("chi_valid"))
+
         if self.config.instrument.apply_bpm == True:
             final_ramp, final_uncert, bpm_diag = (
                 bpm_correct.correct_bad_pixels(
@@ -675,14 +681,21 @@ class StartCalibSA(BasePrimitive):
             self.action.args.ccddata.header['BPMFILE'] = (os.path.basename(bpm),'Bad pixel map used')
             self.logger.info("+++++++++++ Bad pixel correction completed +++++++++++")
 
-            plot_path = scbasic.plot_bad_pixel_correction_comparison(
-                slope_before=final_slope,
-                slope_after=final_ramp,
+            fig, axes, diagnostics = scbasic.plot_l1_diagnostics(
+                slope=final_ramp,
+                uncertainty=uncert,
+                chisq=chisq,
+                dq=quality_map,
                 output_dir=plot_dir,
-                filename=f"{self.action.args.name}_bpm_comp.png",
-                title="SCALES — Bad-Pixel Correction",
+                filename=f"{self.action.args.name}_L1_diagnostics.png",
+                title="SCALES — L1 Detector Diagnostics",
                 unit="DN/s",
-                show=False)
+                reference_width=4,
+                uncertainty_max=1e6,
+                dq_marker_size=1.0,
+                dpi=300,
+                show=False,
+                show_statistics=False)
         else:
             self.action.args.ccddata.header['BPMCORR'] = (False,'Bad pixel map applied')
             self.action.args.ccddata.header['BPMFILE'] = ('NONE','Bad pixel map used')
@@ -693,7 +706,7 @@ class StartCalibSA(BasePrimitive):
         self.action.args.ccddata.uncertainty = StdDevUncertainty(final_uncert.astype(np.float32))
 
         if chisq is not None:
-            self.action.args.ccddata.chisq = chisq.astype(np.float32)
+            self.action.args.ccddata.chisq = reduced_chisq.astype(np.float32)
         else:
             self.action.args.ccddata.chisq = None
 
