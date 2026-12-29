@@ -136,8 +136,9 @@ class LinearityCorrect(BasePrimitive):
                             )
                         )
                     self.action.args.ccddata.data = corrected_cube
-                    self.action.args.ccddata.header['HISTORY'] = (f'Linearity correction applied using {os.path.basename(lin_coeff)}')
-                    
+                    self.action.args.ccddata.header['LINCORR'] = (True,'Linearity correction applied')
+                    self.action.args.ccddata.header['LINFILE'] = (os.path.basename(lin_coeff),'Linearity coefficient file used')
+                    self.action.args.ccddata.header.add_history('Detector nonlinearity correction applied.')
                     fig, axes = scbasic.plot_linearity_correction_diagnostics(
                         raw_cube=sci_im_full_original,
                         corrected_cube=corrected_cube,
@@ -154,6 +155,8 @@ class LinearityCorrect(BasePrimitive):
                 else:
                     self.action.args.ccddata.data = sci_im_full_original
                     self.logger.info("+++++++++++ linearity correction not applied +++++++++++")
+                    self.action.args.ccddata.header['LINCORR'] = (False, 'Linearity correction applied')
+                    self.action.args.ccddata.header['LINFILE'] = ('NONE', 'Linearity coefficient file used')
 
                 #print('NaNs in the linearity corrected data=',np.isnan(corrected_cube).sum())
                 

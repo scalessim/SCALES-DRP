@@ -9,7 +9,7 @@ import time
 import os
 from scipy import sparse
 import scalesdrp.primitives.saturation_correct as saturation_correct
-import scalesdrp.primitives.bpm_correction as bpm #bpm correction
+import scalesdrp.primitives.bpm_correction as bpm_correct #bpm correction
 from tqdm import tqdm
 from astropy.nddata import StdDevUncertainty
 from scalesdrp.core.scales_proctab import Proctab
@@ -73,16 +73,12 @@ class RampFit(BasePrimitive):
             calibfilepath = self.context.calib_file_path
             calib_path = str(get_resource_path(package, calibfilepath))+'/'
             if obsmode =='Im':
-                rmat1 = sparse.load_npz(calib_path+self.context.bpmat_img)
                 bpm = self.context.bpm_img
                 master_bpm = fits.getdata(calib_path+bpm)
 
                 if det_config =='5.0 MHz':  #fast1.0
                     readnoise = self.context.sig_map_img_fast1
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                    #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_img_fast1)
-                    #bpm = self.context.bpm_img_fast1
-                    #master_bpm = fits.getdata(calib_path+bpm)
                     gain = self.context.gain_img_fast1
                     sat_map_file = self.context.sat_map_img_fast1
                     with fits.open(calib_path+sat_map_file) as hdul:
@@ -92,9 +88,6 @@ class RampFit(BasePrimitive):
                     readnoise = self.context.sig_map_img_fast0p6
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
                     SIG_map_scaled[np.where(np.isnan(SIG_map_scaled)==True)] = np.nanmedian(SIG_map_scaled)
-                    #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_img_fast0p6)
-                    #bpm = self.context.bpm_img_fast0p6
-                    #master_bpm = fits.getdata(calib_path+bpm)
                     gain = self.context.gain_img_fast0p6
                     sat_map_file = self.context.sat_map_img_fast0p6
                     with fits.open(calib_path+sat_map_file) as hdul:
@@ -103,36 +96,26 @@ class RampFit(BasePrimitive):
                 elif det_config =='20.0 MHz': #slow
                     readnoise = self.context.sig_map_img_slow
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                    #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_img_slow)
-                    #bpm = self.context.bpm_img_slow
-                    #master_bpm = fits.getdata(calib_path+bpm)
                     gain = self.context.gain_img_slow
                     sat_map_file = self.context.sat_map_img_slow
                     with fits.open(calib_path+sat_map_file) as hdul:
                         sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
                 else: #default if MCLCOCK is not one of those specified above
-                    readnoise = self.context.sig_map_img_fast0p6
+                    readnoise = self.context.sig_map_img_fast1
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                    #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_img_fast0p6)
-                    #bpm = self.context.bpm_img_fast0p6
-                    #master_bpm = fits.getdata(calib_path+bpm)
-                    gain = self.context.gain_img_fast0p6
-                    sat_map_file = self.context.sat_map_img_fast0p6
+                    gain = self.context.gain_img_fast1
+                    sat_map_file = self.context.sat_map_img_fast1
                     with fits.open(calib_path+sat_map_file) as hdul:
                         sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
             elif obsmode =='IFS':
-                rmat1 = sparse.load_npz(calib_path+self.context.bpmat_ifs)
                 bpm = self.context.bpm_ifs
                 master_bpm = fits.getdata(calib_path+bpm)
 
                 if det_config =='5.0 MHz':  #fast1.0
                     readnoise = self.context.sig_map_ifs_fast1
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                    #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_ifs_fast1)
-                    #bpm = self.context.bpm_ifs_fast1
-                    #master_bpm = fits.getdata(calib_path+bpm)
                     gain = self.context.gain_ifs_fast1
                     sat_map_file = self.context.sat_map_ifs_fast1
                     with fits.open(calib_path+sat_map_file) as hdul:
@@ -141,9 +124,6 @@ class RampFit(BasePrimitive):
                 elif det_config =='9.0 MHz': #fast1.0
                     readnoise = self.context.sig_map_ifs_fast0p6
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                    #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_ifs_fast0p6)
-                    #bpm = self.context.bpm_ifs_fast0p6
-                    #master_bpm = fits.getdata(calib_path+bpm)
                     gain = self.context.gain_ifs_fast0p6
                     sat_map_file = self.context.sat_map_ifs_fast0p6
                     with fits.open(calib_path+sat_map_file) as hdul:
@@ -152,22 +132,16 @@ class RampFit(BasePrimitive):
                 elif det_config =='20.0 MHz': #slow
                     readnoise = self.context.sig_map_ifs_slow
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                    #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_ifs_slow)
-                    #bpm = self.context.bpm_ifs_slow
-                    #master_bpm = fits.getdata(calib_path+bpm)
                     gain = self.context.gain_ifs_slow
                     sat_map_file = self.context.sat_map_ifs_slow
                     with fits.open(calib_path+sat_map_file) as hdul:
                         sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
                 else: #default
-                    readnoise = self.context.sig_map_ifs_fast0p6
+                    readnoise = self.context.sig_map_ifs_fast1
                     SIG_map_scaled = fits.getdata(calib_path+readnoise)
-                    #rmat1 = sparse.load_npz(calib_path+self.context.bpmat_ifs_fast0p6)
-                    #bpm = self.context.bpm_ifs_fast0p6
-                    #master_bpm = fits.getdata(calib_path+bpm)
-                    gain = self.context.gain_ifs_fast0p6
-                    sat_map_file = self.context.sat_map_ifs_fast0p6
+                    gain = self.context.gain_ifs_fast1
+                    sat_map_file = self.context.sat_map_ifs_fast1
                     with fits.open(calib_path+sat_map_file) as hdul:
                         sat_map = np.asarray(hdul["SATURATION"].data, dtype=float)
 
@@ -248,7 +222,9 @@ class RampFit(BasePrimitive):
                         show=False)
                     plt.close(fig)
 
-                    self.action.args.ccddata.header['HISTORY'] = (f'Saturation map applied using {os.path.basename(sat_map_file)}')
+                    self.action.args.ccddata.header['SATCORR'] = (True,'Saturation mask correction applied')
+                    self.action.args.ccddata.header['SATFILE'] = (os.path.basename(sat_map_file),'Saturation map used')
+                    self.action.args.ccddata.header.add_history('Saturation mask applied.')
                     self.logger.info("+++++++++++ ramp fitting started +++++++++++")
                     final_slope,final_reset,uncert,chisq = scbasic.ramp_fit(
                         sci_im_full_original,
@@ -260,8 +236,9 @@ class RampFit(BasePrimitive):
                 elif self.config.instrument.apply_sat_mask == False:
 
                     self.action.args.ccddata.dq = None
-                    self.action.args.ccddata.header['HISTORY'] = (f'Saturation map NOT applied')    
-                
+                    self.action.args.ccddata.header['SATCORR'] = (False,'Saturation mask correction applied')
+                    self.action.args.ccddata.header['SATFILE'] = ('NONE','Saturation map used')
+                    
                     self.logger.info("+++++++++++ ramp fitting started +++++++++++")
                     final_slope,final_reset,uncert,chisq = scbasic.ramp_fit(
                         sci_im_full_original,
@@ -270,42 +247,86 @@ class RampFit(BasePrimitive):
                         group_dq = None,
                         gain = gain)      # slope, uncert in DN/s; reset in DN
 
-                self.action.args.ccddata.header['HISTORY'] =(f'Readnoise map applied using {os.path.basename(readnoise)}')
+                self.action.args.ccddata.header['RNFILE'] = (os.path.basename(readnoise),'Readnoise map used')
                 info = scbasic.RAMP_FIT_LAST_INFO
                 self.logger.info(f"Ramp fit: OLS fallback for {100 * info.get('ols_frac', np.nan):.3f}% of pixels")
-
+                self.action.args.ccddata.header.add_history('Ramp fitting completed.')
                 #print('NaNs in the slope data=',np.isnan(final_slope).sum())
-                self.action.args.ccddata.chisq = chisq
+                
+
+            fit_info = (
+                getattr(scbasic, "RAMP_FIT_LAST_INFO", None)
+                if n_reads > 1 else None)
+            failed_mask = (
+                fit_info.get("failed_mask")
+                if fit_info is not None else None)
+            bpm_diag = None
+
+            reduced_chisq = scbasic.calculate_reduced_chisq(
+                chisq=chisq,
+                dof=fit_info.get("dof"),
+                failed_mask=fit_info.get("failed_mask"),
+                chi_valid=fit_info.get("chi_valid"))
+            
+            if chisq is not None:
+                self.action.args.ccddata.chisq = reduced_chisq.astype(np.float32)
+            else:
+                self.action.args.ccddata.chisq = None
 
             if self.config.instrument.apply_bpm == True:
                 self.logger.info("+++++++++++ Bad pixel correction started +++++++++++")
-                final_ramp1 = rmat1*np.matrix(final_slope.flatten().reshape([np.prod(final_slope.shape),1]))
-                final_ramp = np.array(final_ramp1).reshape(final_slope.shape)
-
-                final_ramp1_uncert = rmat1*np.matrix(uncert.flatten().reshape([np.prod(uncert.shape),1]))
-                final_uncert = np.array(final_ramp1_uncert).reshape(uncert.shape)
-                self.action.args.ccddata.header['HISTORY'] =(f'bad pixel map applied using {os.path.basename(bpm)}')
+                final_ramp, final_uncert, bpm_diag = (
+                bpm_correct.correct_bad_pixels(
+                    final_slope=final_slope,
+                    uncert=uncert,
+                    bpmap=master_bpm,
+                    failed_mask=failed_mask,
+                    quality_map=quality_map,
+                    good_read_mask=good_read_mask,
+                    saturation_map=sat_map,
+                    ramp_cube=sci_im_full_original,
+                    fit_info=fit_info,
+                    neighbor_radius=1,
+                    min_valid_pairs=2,
+                    min_good_pixels=4,
+                    max_box_size=21,
+                    uncertainty_limit=1e20,
+                    ref_width=4,
+                    exclude_zero_slope=True,
+                    preserve_failed_fits=True,
+                    return_diagnostics=True,
+                    logger=self.logger))
+                self.action.args.ccddata.header['BPMCORR'] = (True,'Bad pixel map applied')
+                self.action.args.ccddata.header['BPMFILE'] = (os.path.basename(bpm),'Bad pixel map used')
+                self.action.args.ccddata.header.add_history('Bad pixel correction applied.')
                 self.logger.info("+++++++++++ Bad pixel correction completed +++++++++++")
-                plot_path = scbasic.plot_bad_pixel_correction_comparison(
-                    slope_before=final_slope,
-                    slope_after=final_ramp,
-                    output_dir=plot_dir,
-                    filename=f"{self.action.args.name}_bpm_comp.png",
-                    title="SCALES — Bad-Pixel Correction",
-                    unit="DN/s",
-                    show=False)
             else:
                 self.logger.info("+++++++++++ Bad pixel correction is turned off +++++++++++")
                 final_ramp = final_slope
                 final_uncert = uncert
-                self.action.args.ccddata.header['HISTORY'] =(f'bad pixel map is NOT applied')
-            
+                self.action.args.ccddata.header['BPMCORR'] = (False,'Bad pixel map applied')
+                self.action.args.ccddata.header['BPMFILE'] = ('NONE','Bad pixel map used')
             
             #print('NaNs in the bpm corrected slope data=',np.isnan(final_ramp).sum())
 
             self.action.args.ccddata.data = final_ramp
             self.action.args.ccddata.uncertainty = final_uncert
 
+            fig, axes, diagnostics = scbasic.plot_l1_diagnostics(
+                slope=self.action.args.ccddata.data,
+                uncertainty=self.action.args.ccddata.uncertainty,
+                chisq=self.action.args.ccddata.chisq,
+                dq=quality_map,
+                output_dir=plot_dir,
+                filename=f"{self.action.args.name}_L1_diagnostics.png",
+                title="SCALES — L1 Detector Diagnostics",
+                unit="DN/s",
+                reference_width=4,
+                uncertainty_max=1e6,
+                dq_marker_size=1.0,
+                dpi=300,
+                show=False,
+                show_statistics=False)
             # L1 ramp-fit QC cards (RQ*, QCFLAG)
             try:
                 rq_cards, rq_failed, rq_warned = qc.ramp_qc(
@@ -353,7 +374,6 @@ class RampFit(BasePrimitive):
                     n_failed = int(np.count_nonzero(active & failed))
                     n_no_pairs = int(np.count_nonzero(active & no_pairs))
                     n_with_pairs = int(np.count_nonzero(active & failed & ~no_pairs))
-                    n_corrected = int(np.count_nonzero(active & failed & corrected_mask))
                     recovery_cards = {
                         "RQNACT": (n_active, "Active pixels, excluding reference border"),
                         "RQNFIT": (n_active - n_failed, "Successful original ramp fits"),
@@ -364,8 +384,6 @@ class RampFit(BasePrimitive):
                         "RQFPAIR": (n_with_pairs, "Failed fits despite valid input pairs"),
                         "RQJEMPTY": (int(np.count_nonzero(active & emptied)), "Pixels with all pairs rejected by jumps"),
                         "RQJFAIL": (int(np.count_nonzero(active & jump_failed)), "Pixels with jump detection exceptions"),
-                        "RQNCORR": (n_corrected, "Failed slope pixels interpolated"),
-                        "RQNCLEFT": (n_failed - n_corrected, "Failed slopes not locally interpolated"),
                     }
                     qc.set_cards(self.action.args.ccddata.header, recovery_cards)
                 except Exception as e:

@@ -1,6 +1,7 @@
 import time
 import os
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from astropy.io import fits
 from scipy.ndimage import median_filter, binary_dilation, label
 from scipy import sparse
@@ -255,6 +256,178 @@ def conservative_row_filter(original, corrected, valid, min_fraction=0.20):
     return original & ~removed, removed
 
 
+def directional_background(
+    image,
+    valid_mask=None,
+    kernel_size=31,
+    nchans=4,
+    ref_width=4,
+    min_valid_fraction=0.5,
+    block_rows=32,
+):
+    """Estimate the horizontal local median without the central pixel.
+
+    Windows are restricted to each amplifier, with no reflected/duplicated
+    samples at boundaries. Reference, nonfinite and excluded pixels never
+    contribute. Rows are processed in blocks to limit memory use. Locations
+    with insufficient valid neighbours remain NaN; no input is modified.
+    """
+    image = np.asarray(image, dtype=np.float32)
+    if image.ndim != 2:
+        raise ValueError("image must be 2D")
+    ny, nx = image.shape
+    if (not isinstance(kernel_size, (int, np.integer))
+            or kernel_size < 3 or kernel_size % 2 == 0):
+        raise ValueError("kernel_size must be an odd integer >= 3")
+    if (not isinstance(nchans, (int, np.integer))
+            or nchans < 1 or nx % nchans != 0):
+        raise ValueError("Invalid amplifier geometry")
+    if (not isinstance(ref_width, (int, np.integer))
+            or ref_width < 0 or 2 * ref_width >= min(ny, nx)):
+        raise ValueError("Invalid reference pixel width")
+    if not 0 < min_valid_fraction <= 1:
+        raise ValueError("min_valid_fraction must be in (0, 1]")
+    if not isinstance(block_rows, (int, np.integer)) or block_rows < 1:
+        raise ValueError("block_rows must be a positive integer")
+
+    valid = np.isfinite(image)
+    if valid_mask is not None:
+        valid_mask = np.asarray(valid_mask, dtype=bool)
+        if valid_mask.shape != image.shape:
+            raise ValueError("valid_mask must match image shape")
+        valid &= valid_mask
+    if ref_width:
+        valid[:ref_width, :] = False
+        valid[-ref_width:, :] = False
+        valid[:, :ref_width] = False
+        valid[:, -ref_width:] = False
+
+    background = np.full(image.shape, np.nan, dtype=np.float32)
+    half = kernel_size // 2
+    min_valid = int(np.ceil(min_valid_fraction * (kernel_size - 1)))
+    chsize = nx // nchans
+    for amp in range(nchans):
+        x0, x1 = amp * chsize, (amp + 1) * chsize
+        for y0 in range(0, ny, block_rows):
+            y1 = min(y0 + block_rows, ny)
+            region = image[y0:y1, x0:x1].copy()
+            local_valid = valid[y0:y1, x0:x1]
+            region[~local_valid] = np.nan
+            padded = np.pad(region, ((0, 0), (half, half)),
+                            mode="constant", constant_values=np.nan)
+            windows = sliding_window_view(padded, kernel_size, axis=1).copy()
+            windows[..., half] = np.nan
+            counts = np.sum(np.isfinite(windows), axis=-1)
+            eligible = local_valid & (counts >= min_valid)
+            # Exclude empty windows before nanmedian to avoid all-NaN warnings.
+            if np.any(eligible):
+                background[y0:y1, x0:x1][eligible] = np.nanmedian(
+                    windows[eligible], axis=-1, overwrite_input=True)
+
+    return background, image - background
+
+
+def verify_directional_dark_candidates(
+    image, hot, cold, valid, protected,
+    hot_threshold, cold_threshold,
+    kernel_size=31, sigma_thresh=2.0,
+    min_structure_fraction=0.70, nchans=4, ref_width=4,
+    min_valid_fraction=0.5, block_rows=32,
+    apply_to_hot=True,
+):
+    """Conservatively suppress structure-related dark HOT/COLD candidates.
+
+    Compare candidates against a directional baseline and require a normal
+    residual (within sigma_thresh robust population sigma) plus positive
+    signed structure evidence: either the background itself exceeds the
+    original cutoff, or it explains at least min_structure_fraction of
+    the original deviation from the dark population median.
+
+    protected denotes additional primary defect evidence. Such pixels,
+    unassessed candidates and candidates outside the science area are never
+    suppressed. This is a statistical screening heuristic, not proof that
+    a pixel is good. Return revised masks, diagnostic masks, and maps.
+    """
+    if not np.isfinite(sigma_thresh) or sigma_thresh <= 0:
+        raise ValueError("sigma_thresh must be finite and positive")
+    if not 0 < min_structure_fraction <= 1:
+        raise ValueError("min_structure_fraction must be in (0, 1]")
+    image = np.asarray(image, dtype=np.float32)
+    hot, cold, valid, protected = (
+        np.asarray(m, dtype=bool) for m in (hot, cold, valid, protected)
+    )
+    if any(m.shape != image.shape for m in (hot, cold, valid, protected)):
+        raise ValueError("Directional candidate masks must match image shape")
+    valid = valid & np.isfinite(image)
+    background, residual = directional_background(
+        image, valid_mask=valid, kernel_size=kernel_size,
+        nchans=nchans, ref_width=ref_width,
+        min_valid_fraction=min_valid_fraction, block_rows=block_rows,
+    )
+    assessed = valid & np.isfinite(residual) & np.isfinite(background)
+    center = float(np.median(image[valid])) if np.any(valid) else np.nan
+    residual_center = float(np.median(residual[assessed])) if np.any(assessed) else np.nan
+    # Degenerate scatter is not evidence for removing candidates.
+    residual_sigma = (
+        1.4826 * float(np.median(np.abs(residual[assessed] - residual_center)))
+        if np.any(assessed) else np.nan
+    )
+    usable = np.isfinite(residual_sigma) and residual_sigma > 0
+    normal = np.zeros(image.shape, dtype=bool)
+    z = np.full(image.shape, np.nan, dtype=np.float32)
+    if usable:
+        z[assessed] = (residual[assessed] - residual_center) / residual_sigma
+        normal = assessed & (np.abs(z) <= sigma_thresh)
+    else:
+        assessed = np.zeros_like(assessed)
+
+    deviation = image - center
+    bg_deviation = background - center
+    structure_fraction = np.full(image.shape, np.nan, dtype=np.float32)
+    ratio_ok = assessed & (np.abs(deviation) > 1e-12)
+    np.divide(bg_deviation, deviation, out=structure_fraction, where=ratio_ok)
+    evidence_fraction = ratio_ok & (structure_fraction >= min_structure_fraction)
+
+    diagnostics = {}
+    retained = {}
+    for name, candidates, cutoff, sign, enabled in (
+        ("hot", hot, hot_threshold, 1.0, apply_to_hot),
+        ("cold", cold, cold_threshold, -1.0, True),
+    ):
+        # Also require the original pixel and background to have the
+        # correct signed deviation, avoiding sign-reversal artefacts.
+        same_sign = (sign * deviation > 0) & (sign * bg_deviation > 0)
+        original_exceeds = sign * (image - cutoff) > 0
+        background_exceeds = sign * (background - cutoff) > 0
+        eligible = candidates & assessed & normal & same_sign & original_exceeds
+        strong = eligible & background_exceeds
+        suspected = eligible & (background_exceeds | evidence_fraction)
+        # Additional original HOT/COLD criteria are also protected.
+        opposite = cold if name == "hot" else hot
+        supported = protected | opposite
+        suppressed = suspected & ~supported if enabled else np.zeros_like(suspected)
+        retained[name] = candidates & ~suppressed
+        diagnostics.update({
+            f"directional_original_{name}": candidates.copy(),
+            f"directional_strong_{name}": strong,
+            f"directional_suspected_{name}": suspected,
+            f"directional_protected_{name}": suspected & supported,
+            f"directional_unassessed_{name}": candidates & ~assessed,
+            f"directional_suppressed_{name}": suppressed,
+            f"directional_retained_{name}": retained[name],
+        })
+
+    products = {
+        "directional_background": background,
+        "directional_residual": residual,
+        "directional_z": z,
+        "directional_structure_fraction": structure_fraction,
+        "directional_residual_median": np.array([residual_center], dtype=np.float32),
+        "directional_residual_sigma": np.array([residual_sigma], dtype=np.float32),
+    }
+    return retained["hot"], retained["cold"], diagnostics, products
+
+
 def generate_bpm(
     image_stack,
     stack_name="Image Stack",
@@ -299,6 +472,21 @@ def generate_bpm(
     mad_floor_fraction=0.05,
     row_correction=True,
     row_suppression_fraction=0.20,
+
+    # Failed ramp-fit exclusion
+    failed_fit_mask=None,
+    min_valid_frames=3,
+
+    # Optional dark directional crosshatching verification (IM)
+    directional_correction=False,
+    directional_kernel_size=31,
+    directional_sigma_thresh=2.0,
+    directional_min_structure_fraction=0.70,
+    directional_nchans=4,
+    directional_min_valid_fraction=0.5,
+    directional_block_rows=32,
+    directional_apply_to_hot=True,
+    directional_protect_mask=None,
 ):
     """
     Generate classified detector BPM from dark or flat slope-image stacks.
@@ -309,6 +497,33 @@ def generate_bpm(
     2. HOT/COLD can use absolute thresholds.
     3. HOT/COLD can be measured on local-background-subtracted dark image.
        This helps avoid flagging broad dark structure as bad pixels.
+
+    failed_fit_mask : ndarray of bool or None
+        Shape identical to image_stack. True excludes a failed ramp-fit
+        sample from BPM statistics, without assigning a BPM DQ bit.
+        Build this using identify_failed_ramp_fits before slope sentinels
+        are altered. A zero slope alone is not a failure.
+    min_valid_frames : int
+        Minimum finite, non-failed samples for assessment when a failure
+        mask is provided. With no mask, legacy frame-count behavior is
+        retained.
+    directional_correction : bool
+        Apply optional horizontal dark HOT/COLD verification after all
+        primary dark classifications and before neighbour/cluster flags.
+        Disabled by default; ignored for flat stacks.
+    directional_sigma_thresh : float
+        Maximum absolute robust residual z-score for suppression.
+    directional_min_structure_fraction : float
+        Minimum same-sign fraction of the original deviation explained
+        by the background (or require the background itself to cross
+        the original cutoff). Both cases must pass the residual test.
+    directional_apply_to_hot : bool
+        False restricts suppression to COLD; diagnostics remain available
+        for HOT. Absolute dark thresholds remain the original cutoffs.
+    directional_protect_mask : ndarray or None
+        Optional additional 2D primary defect evidence (e.g. flat BPM).
+        Without it, other dark categories protect candidates; any flat
+        defect bit still survives when dark and flat BPMs are combined.
     """
     if image_stack.ndim != 3:
         raise ValueError("image_stack must have shape (n_frames, ny, nx)")
@@ -318,6 +533,10 @@ def generate_bpm(
 
     stack = np.asarray(image_stack, dtype=np.float32)
     n_frames, ny, nx = stack.shape
+    if n_frames == 0:
+        raise ValueError("image_stack must contain at least one frame")
+    if not isinstance(min_valid_frames, (int, np.integer)) or min_valid_frames < 1:
+        raise ValueError("min_valid_frames must be a positive integer")
 
     if spatial_kernel_size % 2 == 0:
         spatial_kernel_size += 1
@@ -334,6 +553,45 @@ def generate_bpm(
 
     ref_mask, science_mask = make_reference_pixel_mask((ny, nx), ref_width=ref_width)
     stats_mask = science_mask.copy() if exclude_reference_from_stats else np.ones((ny, nx), dtype=bool)
+
+    # Record original non-finite values before marking failures as NaN.
+    # Process one frame at a time to avoid large temporary 3D masks.
+    original_nonfinite = np.zeros((ny, nx), dtype=bool)
+    failed_fit_count = np.zeros((ny, nx), dtype=np.uint32)
+    valid_frame_count = np.zeros((ny, nx), dtype=np.uint32)
+
+    if failed_fit_mask is not None:
+        failed_samples = np.asarray(failed_fit_mask, dtype=bool)
+        if failed_samples.shape != stack.shape:
+            raise ValueError("failed_fit_mask must match image_stack shape")
+        # Do not change the caller's calibration stack.
+        stack = stack.copy()
+
+    for i in range(n_frames):
+        finite = np.isfinite(stack[i])
+        if failed_fit_mask is not None:
+            failed = failed_samples[i]
+            original_nonfinite |= ~finite & ~failed
+            failed_fit_count += failed
+            valid_frame_count += finite & ~failed
+            stack[i][failed | ~finite] = np.nan
+        else:
+            original_nonfinite |= ~finite
+            valid_frame_count += finite
+
+    # Distinguish failed / unassessed measurements from detector defects.
+    insufficient_valid = np.zeros((ny, nx), dtype=bool)
+    if failed_fit_mask is not None:
+        insufficient_valid = valid_frame_count < min_valid_frames
+    ramp_excluded = insufficient_valid & (failed_fit_count > 0) & science_mask
+    # Keep the original reference-pixel selection for genuine NONFINITE
+    # flags; missing samples introduced above must never create that bit.
+    nonfinite_stats_mask = stats_mask.copy()
+    stats_mask &= ~insufficient_valid
+
+    print(f"Failed ramp-fit samples (science): {failed_fit_count[science_mask].sum():,}")
+    print(f"Science pixels excluded after ramp failure: {ramp_excluded.sum():,}")
+    print(f"Science pixels assessed: {(stats_mask & science_mask).sum():,}")
 
     dq_map = np.zeros((ny, nx), dtype=np.uint16)
 
@@ -359,8 +617,9 @@ def generate_bpm(
     # --------------------------------------------------
     # 0. Non-finite pixels
     # --------------------------------------------------
-    nonfinite_any = np.any(~np.isfinite(stack), axis=0)
-    nonfinite_any &= stats_mask
+    nonfinite_any = original_nonfinite & nonfinite_stats_mask
+    # Preserve genuine nonfinite defects, except at ramp-excluded pixels.
+    nonfinite_any &= ~ramp_excluded
 
     masks["nonfinite"] = nonfinite_any
     add_bit(dq_map, nonfinite_any, "NONFINITE")
@@ -373,6 +632,7 @@ def generate_bpm(
     # 1. Median image
     # --------------------------------------------------
     stack_median = np.nanmedian(stack, axis=0)
+    stack_median[insufficient_valid] = np.nan
 
     # --------------------------------------------------
     # 2. Temporal instability
@@ -391,6 +651,7 @@ def generate_bpm(
         )
     )
 
+    temporal_sigma_map[insufficient_valid] = np.nan
     masks["unstable"] = unstable
     add_bit(dq_map, unstable, "UNSTABLE")
 
@@ -515,6 +776,7 @@ def generate_bpm(
 
         low_qe &= finite
         high_response &= finite
+        flat_response[insufficient_valid] = np.nan
 
         masks["low_qe"] = low_qe
         masks["high_response"] = high_response
@@ -540,6 +802,8 @@ def generate_bpm(
         frame = stack[i].copy()
 
         finite = np.isfinite(frame) & stats_mask
+        if not np.any(finite):
+            continue
         fill_value = np.nanmedian(frame[finite]) if np.any(finite) else 0.0
 
         frame_fill = frame.copy()
@@ -580,7 +844,7 @@ def generate_bpm(
         local_sigma = 1.4826 * local_mad
 
         finite_local_sigma = local_sigma[
-            np.isfinite(local_sigma) & (local_sigma > 0) & stats_mask
+            np.isfinite(local_sigma) & (local_sigma > 0) & finite
         ]
 
         if finite_local_sigma.size > 0:
@@ -596,7 +860,7 @@ def generate_bpm(
         ] = local_sigma_floor
 
         spatial_outlier = abs_dev > (spatial_sigma_thresh * local_sigma)
-        spatial_outlier &= stats_mask
+        spatial_outlier &= finite
 
         spatial_count += spatial_outlier.astype(np.uint16)
         if row_correction:
@@ -624,23 +888,72 @@ def generate_bpm(
     print(f"Spatial persistent outliers: {np.sum(spatial_bpm)} ({time.time() - start:.2f}s)")
 
     # --------------------------------------------------
+    # 5b. Optional directional verification of dark HOT/COLD
+    # --------------------------------------------------
+    # Run after all primary dark evidence is available, but before any
+    # derived adjacency/cluster bits are assigned.
+    directional_products = {}
+    if mode == "dark" and directional_correction:
+        protected = (
+            masks["nonfinite"] | masks["unstable"]
+            | masks["spatial_outlier"]
+        )
+        if directional_protect_mask is not None:
+            extra = np.asarray(directional_protect_mask, dtype=bool)
+            if extra.shape != (ny, nx):
+                raise ValueError("directional_protect_mask must match detector shape")
+            protected |= extra
+
+        hot, cold, diagnostic_masks, directional_products = (
+            verify_directional_dark_candidates(
+                dark_test_image, masks["hot"], masks["cold"],
+                finite_test & science_mask, protected,
+                hot_threshold, cold_threshold,
+                kernel_size=directional_kernel_size,
+                sigma_thresh=directional_sigma_thresh,
+                min_structure_fraction=directional_min_structure_fraction,
+                nchans=directional_nchans, ref_width=ref_width,
+                min_valid_fraction=directional_min_valid_fraction,
+                block_rows=directional_block_rows,
+                apply_to_hot=directional_apply_to_hot,
+            )
+        )
+        masks.update(diagnostic_masks)
+        for name, revised in (("hot", hot), ("cold", cold)):
+            removed = masks[f"directional_suppressed_{name}"]
+            # Clear only the original class bit, never another defect bit.
+            bit = np.uint16(DQ_BITS[name.upper()])
+            dq_map[removed] &= np.bitwise_not(bit)
+            masks[name] = revised
+            print(f"Directional {name.upper()} candidates: "
+                  f"{masks[f'directional_original_{name}'].sum():,}")
+            print(f"Directional {name.upper()} suspected: "
+                  f"{masks[f'directional_suspected_{name}'].sum():,}")
+            print(f"Directional {name.upper()} protected: "
+                  f"{masks[f'directional_protected_{name}'].sum():,}")
+            print(f"Directional {name.upper()} unassessed: "
+                  f"{masks[f'directional_unassessed_{name}'].sum():,}")
+            print(f"Directional {name.upper()} suppressed: {removed.sum():,}")
+            print(f"Directional {name.upper()} retained: {revised.sum():,}")
+
+    # --------------------------------------------------
     # 6. Neighbor expansion
     # --------------------------------------------------
     adj_hot = expand_neighbors(
         masks["hot"],
-        science_mask=science_mask,
+        science_mask=science_mask & ~insufficient_valid,
         radius=neighbor_radius,
     )
 
     adj_low_qe = expand_neighbors(
         masks["low_qe"],
-        science_mask=science_mask,
+        science_mask=science_mask & ~insufficient_valid,
         radius=neighbor_radius,
     )
 
     adj_open = expand_neighbors(
         masks["high_response"],
-        science_mask=science_mask,
+        science_mask=science_mask & ~insufficient_valid,
         radius=neighbor_radius,
     )
 
@@ -672,7 +985,7 @@ def generate_bpm(
     cluster_mask = detect_clusters(
         core_defect_mask,
         min_cluster_size=cluster_min_size,
-        science_mask=science_mask,
+        science_mask=science_mask & ~insufficient_valid,
     )
 
     masks["cluster"] = cluster_mask
@@ -684,7 +997,16 @@ def generate_bpm(
     # 8. Final summary
     # --------------------------------------------------
     # Final BPM contains science defects only; retain reference bit in DQ.
+    # Defensive safeguard: no detector BPM bits at ramp-excluded pixels.
+    # Reference pixels keep their original reference DQ bit.
+    dq_map[ramp_excluded] = 0
     final_bpm = (dq_map != 0) & science_mask
+
+    # Diagnostic masks only: no associated BPM DQ bits.
+    masks["ramp_failed_any"] = (failed_fit_count > 0) & science_mask
+    masks["ramp_failed_all"] = (failed_fit_count == n_frames) & science_mask
+    masks["ramp_excluded"] = ramp_excluded
+    masks["bpm_assessed"] = stats_mask & science_mask
 
     print(f"\nSummary for {stack_name}:")
     for key, mask in masks.items():
@@ -694,6 +1016,10 @@ def generate_bpm(
     print(f"  Fraction flagged (science only): {100.0 * np.sum(final_bpm) / np.sum(science_mask):.4f}%")
 
     products = {
+        **directional_products,
+        "failed_fit_count": failed_fit_count,
+        "valid_frame_count": valid_frame_count,
+        "failed_fit_fraction": failed_fit_count.astype(np.float32) / n_frames,
         "stack_median": stack_median,
         "temporal_sigma_map": temporal_sigma_map,
         "temporal_unstable_threshold": np.array([temporal_unstable_threshold], dtype=np.float32),
@@ -795,6 +1121,28 @@ def create_bpm_header(
     )
 
     # ----------------------------------------
+    # Optional directional dark verification provenance
+    # ----------------------------------------
+    hdr["HIERARCH BPM DARK DIRCORR"] = (
+        bool(dark_params.get("directional_correction", False)),
+        "Directional dark verification enabled"
+    )
+    if dark_params.get("directional_correction", False):
+        for card, key, default in (
+            ("DIRKERN", "directional_kernel_size", 31),
+            ("DIRSIG", "directional_sigma_thresh", 2.0),
+            ("DIRFRAC", "directional_min_structure_fraction", 0.70),
+            ("DIRNCH", "directional_nchans", 4),
+            ("DIRVALID", "directional_min_valid_fraction", 0.5),
+            ("DIRHOT", "directional_apply_to_hot", True),
+        ):
+            hdr[f"HIERARCH BPM DARK {card}"] = dark_params.get(key, default)
+        hdr["HIERARCH BPM DARK DIRPROT"] = (
+            dark_params.get("directional_protect_mask") is not None,
+            "Additional supplied defect protection"
+        )
+
+    # ----------------------------------------
     # Input file provenance
     # ----------------------------------------
     hdr.add_history("BPM generated from DARK and FLATLAMP slopes")
@@ -809,16 +1157,28 @@ def create_bpm_header(
 
     return hdr
 
-def bpm_correction(bpmap, min_good_pixels=4, max_box_size=21):
+def bpm_correction(bpmap, min_good_pixels=4, max_box_size=21,
+                   failed_fit_mask=None):
     """
     Build a sparse matrix that replaces BPM pixels with an inverse-distance
     weighted average of nearby good pixels.
 
     bpmap: 2D array
         1 = bad pixel, 0 = good pixel
+    failed_fit_mask : 2D boolean array or None
+        Failed ramp fits are neither interpolation targets nor donors.
+        Their matrix rows remain identity rows. Supply the mask for the
+        current science exposure, not a calibration-stack failure mask.
     """
     bpmap = np.asarray(bpmap)
     ypix, xpix = bpmap.shape
+    if failed_fit_mask is not None:
+        failed_fit_mask = np.asarray(failed_fit_mask, dtype=bool)
+        if failed_fit_mask.shape != bpmap.shape:
+            raise ValueError("failed_fit_mask must match bpmap shape")
+        # Sentinel 2 is neither a replacement target (1) nor a donor (0).
+        bpmap = bpmap.astype(np.int64, copy=True)
+        bpmap[failed_fit_mask] = 2
 
     matrowinds = []
     matcolinds = []
@@ -918,182 +1278,452 @@ def plot_bpm_diagnostics(
     flat_high_response_thresh=1.4,
     dark_min_frames_bad_spatial=4,
     flat_min_frames_bad_spatial=3,
+    dark_spatial_sigma_thresh=None,
+    flat_spatial_sigma_thresh=None,
+    map_dpi=320,
+    map_marker_size=1.5,
 ):
-    """Plot the distributions and actual cutoffs used by ``generate_bpm``.
+    """Save six detection histograms and six final category maps.
 
-    Parameters
-    ----------
-    dark_products, flat_products : dict
-        Fourth outputs of ``generate_bpm`` for dark and flat stacks.
-    dark_masks, flat_masks : dict
-        Third outputs of ``generate_bpm`` for dark and flat stacks.
-    output_dir : str or path-like
-        Directory in which to save the figure and JSON statistics.
-    prefix : str
-        Filename prefix, e.g. ``bpm_IFS_fast06``.
-    ref_width : int
-        Exclude reference border from all distributions.
-    max_hist_samples : int
-        Maximum regularly sampled finite science pixels per distribution;
-        category counts always use the complete masks.
-    bins : int
-        Histogram bin count.
-    save_pdf : bool
-        Save a PDF copy in addition to the PNG.
+    Sigma axes use (value - population median) / (1.4826 * population MAD),
+    with a 1e-6 floor matching generate_bpm. Normalization is computed
+    BEFORE histogram subsampling, on finite assessed science pixels.
+    This reproduces the default generate_bpm science-only statistics.
+    Flat-response sigma is descriptive only; its detection limits are ratios.
+    Spatial persistence remains an integer number of frames.
+    The maps show final category masks, not the pre-suppression candidates.
+    No input arrays, masks or calibration products are modified.
 
-    Returns
-    -------
-    result : dict
-        Keys: ``figure``, ``png_path``, ``pdf_path``, ``json_path``,
-        ``statistics``. Caller may ``plt.close(result['figure'])``.
-
-    Notes
-    -----
-    The dark histogram uses ``dark_residual_image`` if present, otherwise
-    ``dark_level_image``; these are the images tested for HOT/COLD. The flat
-    histogram uses ``flat_response`` tested for LOW_QE/HIGH_RESPONSE.
-    Histograms show *pre-row-suppression* measurement distributions, whereas
-    mask counts show the final flags after any row suppression.
+    Existing return keys are preserved. New keys:
+        map_figure, map_png_path, map_pdf_path.
+    Call plt.close() on both figure objects after use.
     """
+    import os
     import json
+    import numpy as np
     import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap, BoundaryNorm
+    from matplotlib.patches import Patch
+    from matplotlib.ticker import MaxNLocator
 
+    categories = (
+        "nonfinite", "unstable", "hot", "cold", "low_qe",
+        "high_response", "spatial_outlier", "adj_hot", "adj_low_qe",
+        "adj_open", "cluster",
+    )
     output_dir = os.fspath(output_dir)
     os.makedirs(output_dir, exist_ok=True)
     if not isinstance(prefix, str) or not prefix or os.path.basename(prefix) != prefix:
         raise ValueError("prefix must be a nonempty filename prefix, not a path")
+    if max_hist_samples < 1 or bins < 1 or map_dpi < 1:
+        raise ValueError("max_hist_samples, bins and map_dpi must be positive")
+    if ref_width < 0:
+        raise ValueError("ref_width cannot be negative")
 
-    reference = np.asarray(dark_masks["science_pixel"], dtype=bool)
+    dark_science = np.asarray(dark_masks["science_pixel"], dtype=bool)
     flat_science = np.asarray(flat_masks["science_pixel"], dtype=bool)
-    if reference.shape != flat_science.shape:
-        raise ValueError("Dark and flat masks must have matching dimensions")
-    science = reference & flat_science
-    if not np.any(science):
-        raise ValueError("No science pixels available for diagnostic distributions")
+    if dark_science.ndim != 2 or dark_science.shape != flat_science.shape:
+        raise ValueError("Dark and flat science masks must be matching 2-D arrays")
+    if not np.array_equal(dark_science, flat_science):
+        raise ValueError("Dark and flat science-region masks differ")
+    science = dark_science.copy()
+    # Respect the supplied science masks; ref_width is an additional safeguard.
+    if ref_width:
+        science[:ref_width, :] = False
+        science[-ref_width:, :] = False
+        science[:, :ref_width] = False
+        science[:, -ref_width:] = False
+    n_science = int(science.sum())
+    if n_science == 0:
+        raise ValueError("No science pixels available")
+
+    def get_mask(masks, key):
+        arr = np.asarray(masks[key], dtype=bool)
+        if arr.shape != science.shape:
+            raise ValueError(f"Unexpected mask shape for {key}: {arr.shape}")
+        return arr & science
+
+    def assessed(masks):
+        if "bpm_assessed" in masks:
+            return get_mask(masks, "bpm_assessed")
+        if "ramp_excluded" in masks:
+            return science & ~get_mask(masks, "ramp_excluded")
+        return science
+
+    dark_assessed = assessed(dark_masks)
+    flat_assessed = assessed(flat_masks)
 
     def scalar(products, key):
         val = products.get(key)
         if val is None:
             return None
         a = np.asarray(val).ravel()
-        if a.size == 0 or not np.isfinite(a[0]):
+        if not a.size or not np.isfinite(a[0]):
             return None
         return float(a[0])
 
-    def values(products, key, mask=science):
+    def finite_values(products, key, mask):
         arr = products.get(key)
         if arr is None:
             return np.array([], dtype=float)
         arr = np.asarray(arr)
         if arr.shape != mask.shape:
-            return np.array([], dtype=float)
+            raise ValueError(f"Unexpected product shape for {key}: {arr.shape}")
         data = arr[mask]
-        data = data[np.isfinite(data)]
+        return data[np.isfinite(data)]
+
+    rng = np.random.default_rng(42)
+
+    def sample(data):
+        # Random sampling avoids regular strides aliasing detector patterns.
         if data.size > max_hist_samples:
-            step = int(np.ceil(data.size / max_hist_samples))
-            data = data[::step]
+            indices = rng.choice(data.size, size=max_hist_samples, replace=False)
+            data = data[indices]
         return data.astype(np.float64, copy=False)
 
-    def draw_hist(ax, data, title, xlabel, cuts=(), logy=True):
+    def normalization(data):
+        if not data.size:
+            return None
+        median = np.nanmedian(data)
+        sigma = max(1.4826 * np.nanmedian(np.abs(data - median)), 1e-6)
+        return {"median": float(median), "robust_sigma": float(sigma),
+                "population_size": int(data.size)}
+
+    def zvalue(value, norm):
+        if value is None or norm is None:
+            return None
+        return float((value - norm["median"]) / norm["robust_sigma"])
+
+    def draw_hist(ax, data, title, xlabel, cuts, norm=None, sigma_axis=False):
         ax.set_title(title, fontsize=11)
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Sampled science pixels")
-        if data.size:
-            # Quantile zoom makes the population visible despite rare outliers.
-            lo, hi = np.percentile(data, [0.2, 99.8])
-            finite_cuts = [float(v) for v, _, _ in cuts if v is not None and np.isfinite(v)]
-            if finite_cuts:
-                lo = min(lo, min(finite_cuts))
-                hi = max(hi, max(finite_cuts))
-            if lo == hi:
-                lo, hi = lo - 0.5, hi + 0.5
-            pad = (hi - lo) * 0.04
-            lo, hi = lo - pad, hi + pad
-            ax.hist(data, bins=bins, range=(lo, hi), color="steelblue", alpha=0.8)
-            ax.set_xlim(lo, hi)
-            if logy:
-                ax.set_yscale("log")
-            for val, label, color in cuts:
-                if val is not None and np.isfinite(val):
-                    ax.axvline(val, color=color, linewidth=1.7,
-                               linestyle="--", label=f"{label}: {val:.4g}")
-            if finite_cuts:
-                ax.legend(fontsize=8, loc="best")
-            ax.text(0.02, 0.97, f"N sampled={data.size:,}",
-                    transform=ax.transAxes, ha="left", va="top", fontsize=8)
-        else:
+        if not data.size:
             ax.text(0.5, 0.5, "No valid data", ha="center", va="center",
                     transform=ax.transAxes)
+            return
+        data = sample(data)
+        if sigma_axis:
+            if norm is None:
+                raise ValueError(f"Missing normalization for {title}")
+            center, scale = norm["median"], norm["robust_sigma"]
+            data = (data - center) / scale
+        plotted_cuts = [
+            (zvalue(v, norm) if sigma_axis else v, v, label, color)
+            for v, label, color in cuts if v is not None and np.isfinite(v)
+        ]
+        lo, hi = np.percentile(data, [0.2, 99.8])
+        if plotted_cuts:
+            lo = min(lo, *(v for v, _, _, _ in plotted_cuts))
+            hi = max(hi, *(v for v, _, _, _ in plotted_cuts))
+        if lo == hi:
+            lo, hi = lo - 0.5, hi + 0.5
+        pad = 0.04 * (hi - lo)
+        lo, hi = lo - pad, hi + pad
+        ax.hist(data, bins=bins, range=(lo, hi), color="steelblue", alpha=0.85)
+        ax.set_xlim(lo, hi)
+        ax.set_yscale("log")
+        for v, native, label, color in plotted_cuts:
+            label = (f"{label}: {v:+.2f}σ ({native:.4g})" if sigma_axis
+                     else f"{label}: {native:.4g}")
+            ax.axvline(v, color=color, linewidth=1.7, linestyle="--", label=label)
+        if plotted_cuts:
+            ax.legend(fontsize=8, loc="best")
+        ax.text(0.02, 0.97, f"N sampled={data.size:,}",
+                transform=ax.transAxes, ha="left", va="top", fontsize=8)
+        if norm is not None:
+            center, scale = norm["median"], norm["robust_sigma"]
+            if sigma_axis:
+                top = ax.secondary_xaxis("top", functions=(
+                    lambda z: center + scale * z,
+                    lambda x: (x - center) / scale,
+                ))
+                top.set_xlabel("Original slope / scatter units", fontsize=9)
+            else:
+                top = ax.secondary_xaxis("top", functions=(
+                    lambda x: (x - center) / scale,
+                    lambda z: center + scale * z,
+                ))
+                top.set_xlabel("Population robust σ (descriptive only)", fontsize=9)
+            top.tick_params(labelsize=8)
         ax.grid(alpha=0.2)
 
-    dark_test = "dark_residual_image" if dark_products.get("dark_residual_image") is not None else "dark_level_image"
+    def draw_persistence(ax, data, title, min_frames, spatial_sigma):
+        ax.set_title(title, fontsize=11)
+        ax.set_xlabel("Number of frames flagged")
+        ax.set_ylabel("Sampled science pixels")
+        if not data.size:
+            ax.text(0.5, 0.5, "No valid data", ha="center", va="center",
+                    transform=ax.transAxes)
+            return
+        data = sample(data)
+        if np.any(data < 0) or not np.all(data == np.rint(data)):
+            raise ValueError(f"Expected nonnegative integer counts in {title}")
+        max_count = max(int(np.max(data)), int(min_frames))
+        counts = np.bincount(data.astype(int), minlength=max_count + 1)
+        xs = np.arange(max_count + 1)
+        ax.bar(xs, counts, width=0.75, color="steelblue", alpha=0.85)
+        ax.set_yscale("log")
+        ax.set_xlim(-0.5, max_count + 0.5)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        label = f"Persistence: ≥ {min_frames} frames"
+        if spatial_sigma is not None:
+            label += f"\nPer-frame threshold: {spatial_sigma:g}σ"
+        ax.axvline(min_frames - 0.5, color="crimson", linewidth=1.7,
+                   linestyle="--", label=label)
+        ax.legend(fontsize=8, loc="best")
+        ax.text(0.02, 0.97, f"N sampled={data.size:,}",
+                transform=ax.transAxes, ha="left", va="top", fontsize=8)
+        ax.grid(alpha=0.2)
+
+    dark_test = ("dark_residual_image"
+                 if dark_products.get("dark_residual_image") is not None
+                 else "dark_level_image")
     dark_hot = scalar(dark_products, "dark_hot_threshold")
     dark_cold = scalar(dark_products, "dark_cold_threshold")
     flat_low = float(flat_low_response_thresh)
     flat_high = float(flat_high_response_thresh)
+    dark_temporal = scalar(dark_products, "temporal_unstable_threshold")
+    flat_temporal = scalar(flat_products, "temporal_unstable_threshold")
 
-    # Flat-response cutoffs are not stored in products; pass the actual
-    # generate_bpm parameters to this function when they differ from defaults.
+    d_signal = finite_values(dark_products, dark_test, dark_assessed)
+    f_response = finite_values(flat_products, "flat_response", flat_assessed)
+    d_temporal = finite_values(dark_products, "temporal_sigma_map", dark_assessed)
+    f_temporal = finite_values(flat_products, "temporal_sigma_map", flat_assessed)
+    norms = {
+        "dark_signal": normalization(d_signal),
+        "flat_response": normalization(f_response),
+        "dark_temporal": normalization(d_temporal),
+        "flat_temporal": normalization(f_temporal),
+    }
+
     fig, axes = plt.subplots(3, 2, figsize=(14, 15), constrained_layout=True)
-    draw_hist(axes[0, 0], values(dark_products, dark_test),
-              "Dark signal: HOT / COLD", "Dark slope residual (DN)",
+    draw_hist(axes[0, 0], d_signal, "Dark signal: HOT / COLD",
+              "Dark signal deviation (robust σ)",
               [(dark_cold, "Cold cutoff", "royalblue"),
-               (dark_hot, "Hot cutoff", "crimson")])
-    draw_hist(axes[0, 1], values(flat_products, "flat_response"),
-              "Flat response: LOW QE / HIGH RESPONSE", "Normalized flat response",
-              [(flat_low, "Low-QE cutoff", "crimson"),
-               (flat_high, "High-response cutoff", "darkorange")])
-    draw_hist(axes[1, 0], values(dark_products, "temporal_sigma_map"),
-              "Dark temporal scatter", "Temporal MAD × 1.4826 (DN)",
-              [(scalar(dark_products, "temporal_unstable_threshold"), "Unstable cutoff", "crimson")])
-    draw_hist(axes[1, 1], values(flat_products, "temporal_sigma_map"),
-              "Flat temporal scatter", "Temporal MAD × 1.4826 (DN)",
-              [(scalar(flat_products, "temporal_unstable_threshold"), "Unstable cutoff", "crimson")])
-    draw_hist(axes[2, 0], values(dark_products, "spatial_count"),
-              "Dark spatial-outlier persistence", "Number of frames flagged",
-              [(dark_min_frames_bad_spatial - 0.5, "Persistence cutoff", "crimson")], logy=True)
-    draw_hist(axes[2, 1], values(flat_products, "spatial_count"),
-              "Flat spatial-outlier persistence", "Number of frames flagged",
-              [(flat_min_frames_bad_spatial - 0.5, "Persistence cutoff", "crimson")], logy=True)
+               (dark_hot, "Hot cutoff", "crimson")],
+              norm=norms["dark_signal"], sigma_axis=True)
+    draw_hist(axes[0, 1], f_response, "Flat response: LOW QE / HIGH RESPONSE",
+              "Normalized flat response",
+              [(flat_low, "Low-QE cutoff", "royalblue"),
+               (flat_high, "High-response cutoff", "darkorange")],
+              norm=norms["flat_response"])
+    draw_hist(axes[1, 0], d_temporal, "Dark temporal scatter",
+              "Temporal scatter deviation (robust σ)",
+              [(dark_temporal, "Unstable cutoff", "crimson")],
+              norm=norms["dark_temporal"], sigma_axis=True)
+    draw_hist(axes[1, 1], f_temporal, "Flat temporal scatter",
+              "Temporal scatter deviation (robust σ)",
+              [(flat_temporal, "Unstable cutoff", "crimson")],
+              norm=norms["flat_temporal"], sigma_axis=True)
+    draw_persistence(axes[2, 0],
+                     finite_values(dark_products, "spatial_count", dark_assessed),
+                     "Dark spatial-outlier persistence",
+                     dark_min_frames_bad_spatial, dark_spatial_sigma_thresh)
+    draw_persistence(axes[2, 1],
+                     finite_values(flat_products, "spatial_count", flat_assessed),
+                     "Flat spatial-outlier persistence",
+                     flat_min_frames_bad_spatial, flat_spatial_sigma_thresh)
 
     statistics = {
-        "science_pixels": int(science.sum()),
+        "science_pixels": n_science,
         "dark": {}, "flat": {},
         "thresholds": {
             "dark_hot": dark_hot, "dark_cold": dark_cold,
             "flat_low_qe": flat_low, "flat_high_response": flat_high,
-            "dark_temporal": scalar(dark_products, "temporal_unstable_threshold"),
-            "flat_temporal": scalar(flat_products, "temporal_unstable_threshold"),
+            "dark_temporal": dark_temporal, "flat_temporal": flat_temporal,
             "dark_spatial_min_frames": int(dark_min_frames_bad_spatial),
             "flat_spatial_min_frames": int(flat_min_frames_bad_spatial),
         },
+        "normalizations": norms,
+        "thresholds_sigma": {
+            "dark_hot": zvalue(dark_hot, norms["dark_signal"]),
+            "dark_cold": zvalue(dark_cold, norms["dark_signal"]),
+            "dark_temporal": zvalue(dark_temporal, norms["dark_temporal"]),
+            "flat_temporal": zvalue(flat_temporal, norms["flat_temporal"]),
+            "flat_low_qe_descriptive": zvalue(flat_low, norms["flat_response"]),
+            "flat_high_response_descriptive": zvalue(flat_high, norms["flat_response"]),
+            "dark_spatial_per_frame": (float(dark_spatial_sigma_thresh)
+                                       if dark_spatial_sigma_thresh is not None else None),
+            "flat_spatial_per_frame": (float(flat_spatial_sigma_thresh)
+                                       if flat_spatial_sigma_thresh is not None else None),
+        },
     }
+
+    # Count every final category over the full science region, not the sample.
+    combined = np.zeros_like(science)
     for mode, masks, products in (("dark", dark_masks, dark_products),
                                   ("flat", flat_masks, flat_products)):
-        statistics[mode]["flag_counts"] = {
-            key: int(np.count_nonzero(np.asarray(val, dtype=bool) & science))
+        counts = {}
+        union = np.zeros_like(science)
+        for key in categories:
+            if key in masks:
+                mask = get_mask(masks, key)
+                counts[key] = int(mask.sum())
+                union |= mask
+        statistics[mode]["flag_counts"] = counts
+        statistics[mode]["flag_percentages"] = {
+            key: 100.0 * count / n_science for key, count in counts.items()
+        }
+        statistics[mode]["ramp_fit_counts"] = {
+            key: int(get_mask(masks, key).sum())
+            for key in ("ramp_failed_any", "ramp_failed_all", "ramp_excluded", "bpm_assessed")
+            if key in masks
+        }
+        statistics[mode]["directional_counts"] = {
+            key: int(get_mask(masks, key).sum())
             for key, val in masks.items()
-            if np.asarray(val).shape == science.shape and key != "science_pixel"
+            if key.startswith("directional_") and np.asarray(val).shape == science.shape
         }
         statistics[mode]["row_removed_counts"] = {
-            key.removeprefix("row_removed_"): int(np.count_nonzero(np.asarray(val) & science))
+            key.removeprefix("row_removed_"): int(
+                np.count_nonzero(np.asarray(val, dtype=bool) & science))
             for key, val in products.items()
             if key.startswith("row_removed_") and val is not None
             and np.asarray(val).shape == science.shape
         }
+        statistics[mode]["union_flagged_pixels"] = int(union.sum())
+        statistics[mode]["union_flagged_percent"] = 100.0 * union.sum() / n_science
+        combined |= union
+    statistics["combined"] = {
+        "union_flagged_pixels": int(combined.sum()),
+        "union_flagged_percent": float(100.0 * combined.sum() / n_science),
+    }
 
+    # Second figure: final category masks in detector coordinates.
+    map_fig, maps = plt.subplots(3, 2, figsize=(14, 18), constrained_layout=True)
+
+    def count_label(label, mask):
+        n = int(mask.sum())
+        return f"{label}: {n:,} ({100.0*n/n_science:.3f}%)"
+
+    def draw_map(ax, title, layers):
+        handles = []
+        # Display reference pixels in gray.
+        ax.imshow(
+            ~science,
+            cmap=ListedColormap(["white", "#bdbdbd"]),
+            origin="lower",
+            interpolation="nearest",
+            vmin=0,
+            vmax=1,
+            aspect="equal",
+        )
+
+        # Identify overlapping categories.
+        overlap = np.zeros_like(science, dtype=bool)
+
+        if len(layers) == 2:
+            overlap = layers[0][1] & layers[1][1] & science
+
+        # Plot individual categories.
+        for label, mask, color in layers:
+
+            mask = np.asarray(mask, dtype=bool) & science
+
+            # Plot overlapping pixels separately.
+            plot_mask = mask & ~overlap
+
+            yy, xx = np.where(plot_mask)
+
+            ax.scatter(
+                xx,
+                yy,
+                s=map_marker_size,
+                c=color,
+                marker="o",
+                linewidths=0,
+                alpha=1.0,
+                rasterized=True,)
+            handles.append(
+                Patch(
+                    facecolor=color,
+                    label=count_label(label, mask),))
+
+        # Display overlapping categories in purple.
+        if np.any(overlap):
+            yy, xx = np.where(overlap)
+            ax.scatter(
+                xx,
+                yy,
+                s=map_marker_size,
+                c="#7b3294",
+                marker="o",
+                linewidths=0,
+                alpha=1.0,
+                rasterized=True,)
+
+            handles.append(
+                Patch(
+                    facecolor="#7b3294",
+                    label=count_label("Both", overlap),
+                )
+            )
+
+        # Detector coordinates.
+        ny, nx = science.shape
+
+        ax.set_xlim(-0.5, nx - 0.5)
+        ax.set_ylim(-0.5, ny - 0.5)
+
+        ax.set_aspect("equal")
+        ax.set_title(title, fontsize=12)
+        ax.set_xlabel("Detector column")
+        ax.set_ylabel("Detector row")
+        ax.legend(
+            handles=handles,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.11),
+            fontsize=9,
+            frameon=False,
+            ncol=1,)
+
+    draw_map(maps[0, 0], "Dark: hot / cold", [
+        ("HOT", get_mask(dark_masks, "hot"), "#d62728"),
+        ("COLD", get_mask(dark_masks, "cold"), "#2166ac"),
+    ])
+    draw_map(maps[0, 1], "Flat: low QE / high response", [
+        ("LOW QE", get_mask(flat_masks, "low_qe"), "#2166ac"),
+        ("HIGH RESPONSE", get_mask(flat_masks, "high_response"), "#e08214"),
+    ])
+    draw_map(maps[1, 0], "Dark: temporal outliers", [
+        ("UNSTABLE", get_mask(dark_masks, "unstable"), "#d62728"),
+    ])
+    draw_map(maps[1, 1], "Flat: temporal outliers", [
+        ("UNSTABLE", get_mask(flat_masks, "unstable"), "#d62728"),
+    ])
+    draw_map(maps[2, 0], "Dark: persistent spatial outliers", [
+        ("SPATIAL OUTLIER", get_mask(dark_masks, "spatial_outlier"), "#018571"),
+    ])
+    draw_map(maps[2, 1], "Flat: persistent spatial outliers", [
+        ("SPATIAL OUTLIER", get_mask(flat_masks, "spatial_outlier"), "#018571"),
+    ])
+    map_fig.suptitle(
+        f"Final BPM category maps — {prefix}\n"
+        "Percentages exclude reference pixels (gray); categories can overlap",
+        fontsize=15,
+    )
     fig.suptitle(f"BPM detection diagnostics — {prefix}", fontsize=15)
     png_path = os.path.join(output_dir, f"{prefix}_diagnostics.png")
+    map_png_path = os.path.join(output_dir, f"{prefix}_category_maps.png")
     json_path = os.path.join(output_dir, f"{prefix}_diagnostics.json")
-    fig.savefig(png_path, dpi=160)
-    pdf_path = None
+    fig.savefig(png_path, dpi=180)
+    map_fig.savefig(map_png_path, dpi=map_dpi)
+    pdf_path = map_pdf_path = None
     if save_pdf:
         pdf_path = os.path.join(output_dir, f"{prefix}_diagnostics.pdf")
+        map_pdf_path = os.path.join(output_dir, f"{prefix}_category_maps.pdf")
         fig.savefig(pdf_path)
+        map_fig.savefig(map_pdf_path, dpi=map_dpi)
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(statistics, f, indent=2, allow_nan=False)
-    return {"figure": fig, "png_path": png_path, "pdf_path": pdf_path,
-            "json_path": json_path, "statistics": statistics}
+
+    return {
+        "figure": fig, "png_path": png_path, "pdf_path": pdf_path,
+        "json_path": json_path, "statistics": statistics,
+        "map_figure": map_fig, "map_png_path": map_png_path,
+        "map_pdf_path": map_pdf_path,
+    }
 
 
 
@@ -1646,3 +2276,44 @@ def plot_bpm_parameter_validation(
         json.dump(stats, f, indent=2)
     return dict(figures=[fig1, fig2, fig3], paths=[path1, path2, path3],
                 json_path=json_path, statistics=stats)
+
+
+def identify_failed_ramp_fits(
+    slope,
+    uncertainty,
+    chisq,
+):
+    """
+    Identify failed ramp fits using the three failure
+    sentinels assigned by the ramp-fitting algorithm.
+
+    Supports both 2D images and 3D image stacks.
+    """
+
+    slope = np.asarray(slope)
+
+    if hasattr(uncertainty, "array"):
+        uncertainty = uncertainty.array
+
+    uncertainty = np.asarray(uncertainty)
+    chisq = np.asarray(chisq)
+
+    if not (
+        slope.shape == uncertainty.shape == chisq.shape
+    ):
+        raise ValueError(
+            "Slope, uncertainty and chisq shapes must match."
+        )
+
+    return (
+        (slope == 0.0)
+        & np.isclose(
+            uncertainty,
+            1e30,
+            rtol=1e-6,
+            atol=0.0,
+        )
+        & (chisq == -1.0)
+    )
+
+

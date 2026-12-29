@@ -13,34 +13,518 @@ def robust_sigma_mad(x, axis=0):
     med = np.nanmedian(x, axis=axis, keepdims=True)
     return 1.4826 * np.nanmedian(np.abs(x - med), axis=axis)
 
+import numpy as np
+import warnings
 
-def subtract_common_offsets(image, n_channels=4, subtract_global=False,
-                            subtract_amp=False, subtract_row=False,
-                            ref_width=4, active_only=True):
-    img = np.asarray(image, dtype=np.float64).copy()
-    if img.ndim != 2 or n_channels < 1 or img.shape[1] % n_channels:
-        raise ValueError('Expected a 2D image with width divisible by n_channels')
+def investigate_readnoise_structure(
+    rn_map,
+    n_channels=4,
+    ref_width=4,
+    output_file="readnoise_structure.png",
+):
+    """
+    Investigate amplifier, column, row and odd/even
+    variations in the measured read-noise map.
+
+    Input read-noise map must be in DN.
+    """
+
+    rn = np.asarray(rn_map, dtype=np.float64).copy()
+
+    if rn.ndim != 2:
+        raise ValueError("Expected a 2D read-noise map.")
+
+    ny, nx = rn.shape
+
+    if n_channels < 1 or nx % n_channels:
+        raise ValueError("Invalid number of channels.")
+
+    if ref_width < 0 or 2 * ref_width >= min(ny, nx):
+        raise ValueError("Invalid reference pixel width.")
+
+    rn[~np.isfinite(rn) | (rn <= 0)] = np.nan
+
+    if ref_width > 0:
+        rn[:ref_width, :] = np.nan
+        rn[-ref_width:, :] = np.nan
+        rn[:, :ref_width] = np.nan
+        rn[:, -ref_width:] = np.nan
+
+    channel_width = nx // n_channels
+
+    fig, axes = plt.subplots(
+        2, 2,
+        figsize=(15, 10),
+        constrained_layout=True,
+    )
+
+    colors = plt.cm.tab10(
+        np.arange(n_channels) % 10
+    )
+
+    print("\n" + "=" * 75)
+    print("READ-NOISE STRUCTURE DIAGNOSTICS")
+    print("=" * 75)
+
+    for ch in range(n_channels):
+
+        start = ch * channel_width
+        end = (ch + 1) * channel_width
+
+        channel = rn[:, start:end]
+
+        x = np.arange(start, end)
+
+        # Detector column parity
+        even = channel[:, x % 2 == 0]
+        odd = channel[:, x % 2 == 1]
+
+        with warnings.catch_warnings():
+
+            warnings.simplefilter(
+                "ignore", RuntimeWarning
+            )
+
+            median_rn = np.nanmedian(channel)
+
+            even_rn = np.nanmedian(even)
+            odd_rn = np.nanmedian(odd)
+
+            col_profile = np.nanmedian(
+                channel, axis=0
+            )
+
+            row_profile = np.nanmedian(
+                channel, axis=1
+            )
+
+        parity_difference = (
+            100.0 * (even_rn - odd_rn) / median_rn
+        )
+
+        print(f"\nChannel {ch + 1}")
+        print(f"Columns       : {start}–{end - 1}")
+        print(f"Median RN     : {median_rn:.6f} DN")
+        print(f"Even-column RN: {even_rn:.6f} DN")
+        print(f"Odd-column RN : {odd_rn:.6f} DN")
+        print(f"Even-odd diff : {parity_difference:.4f}%")
+
+        # (a) Column profile
+        axes[0, 0].plot(
+            x,
+            col_profile,
+            color=colors[ch],
+            label=f"CH {ch + 1}",
+        )
+
+        # (b) Row profile
+        axes[0, 1].plot(
+            np.arange(ny),
+            row_profile,
+            color=colors[ch],
+            label=f"CH {ch + 1}",
+        )
+
+        # (c) Read-noise distribution
+        values = channel[np.isfinite(channel)]
+
+        if values.size:
+
+            axes[1, 0].hist(
+                values,
+                bins=150,
+                range=(0, 2 * np.nanmedian(rn)),
+                density=True,
+                histtype="step",
+                color=colors[ch],
+                lw=1.5,
+                label=f"CH {ch + 1}",
+            )
+
+        # (d) Odd/even read noise
+        axes[1, 1].bar(
+            ch + 1 - 0.18,
+            even_rn,
+            width=0.36,
+            color="tab:blue",
+            label="Even" if ch == 0 else None,
+        )
+
+        axes[1, 1].bar(
+            ch + 1 + 0.18,
+            odd_rn,
+            width=0.36,
+            color="tab:orange",
+            label="Odd" if ch == 0 else None,
+        )
+
+    axes[0, 0].set_title("(a) Column-wise median RN")
+    axes[0, 0].set_xlabel("Detector column")
+    axes[0, 0].set_ylabel("Read noise (DN)")
+
+    axes[0, 1].set_title("(b) Row-wise median RN")
+    axes[0, 1].set_xlabel("Detector row")
+    axes[0, 1].set_ylabel("Read noise (DN)")
+
+    axes[1, 0].set_title("(c) Channel-wise RN distribution")
+    axes[1, 0].set_xlabel("Read noise (DN)")
+    axes[1, 0].set_ylabel("Probability density")
+
+    axes[1, 1].set_title("(d) Odd/even column RN")
+    axes[1, 1].set_xlabel("Amplifier channel")
+    axes[1, 1].set_ylabel("Median read noise (DN)")
+    axes[1, 1].set_xticks(
+        np.arange(1, n_channels + 1)
+    )
+
+    for ax in axes.ravel():
+        ax.legend(frameon=False)
+        ax.grid(alpha=0.2)
+
+    for ch in range(1, n_channels):
+
+        axes[0, 0].axvline(
+            ch * channel_width,
+            color="gray",
+            ls="--",
+            alpha=0.5,
+        )
+
+    fig.savefig(
+        output_file,
+        dpi=300,
+        bbox_inches="tight",
+    )
+
+    plt.show()
+
+    return fig, axes
+
+def subtract_common_offsets(
+    image,
+    n_channels=4,
+    subtract_global=False,
+    subtract_amp=False,
+    subtract_row=False,
+    ref_width=4,
+    active_only=True,
+    subtract_col=False,
+    subtract_channel_row=False,
+):
+    """
+    Remove residual common offsets from a 2D detector image.
+
+    Corrections are applied sequentially:
+
+        1. Global median subtraction
+        2. Amplifier-wise median subtraction
+        3. Full-detector row median subtraction
+        4. Channel-wise row median subtraction
+        5. Column-wise median subtraction
+
+    Parameters
+    ----------
+    image : ndarray
+        Input 2D detector image.
+
+    n_channels : int
+        Number of detector amplifier channels.
+
+    subtract_global : bool
+        Subtract the global detector median.
+
+    subtract_amp : bool
+        Subtract the median independently within
+        each amplifier.
+
+    subtract_row : bool
+        Subtract one median per full detector row.
+
+    ref_width : int
+        Width of the detector reference pixel border.
+
+    active_only : bool
+        Exclude reference pixels from offset estimation.
+
+    subtract_col : bool
+        Subtract one median per detector column.
+
+    subtract_channel_row : bool
+        Subtract the row median independently within
+        each amplifier channel.
+
+    Returns
+    -------
+    img : ndarray
+        Offset-corrected detector image.
+
+    Notes
+    -----
+    The input image is not modified.
+
+    Reference pixels can be excluded from offset
+    estimation, but the estimated corrections are
+    applied to the corresponding full detector region.
+
+    All calculations remain in the input image units.
+    """
+
+    img = np.asarray(
+        image,
+        dtype=np.float64,
+    ).copy()
+
+    if img.ndim != 2:
+        raise ValueError("Expected a 2D detector image.")
+
     ny, nx = img.shape
-    if not 0 <= ref_width < min(ny, nx) // 2:
-        raise ValueError('Invalid ref_width')
+
+    if n_channels < 1 or nx % n_channels != 0:
+        raise ValueError(
+            "Detector width must be divisible by n_channels."
+        )
+
+    if ref_width < 0 or 2 * ref_width >= min(ny, nx):
+        raise ValueError("Invalid reference pixel width.")
+
+    channel_width = nx // n_channels
+
+    # --------------------------------------------------------
+    # Valid pixels for offset estimation
+    # --------------------------------------------------------
     valid = np.isfinite(img)
-    if active_only and ref_width:
-        valid[:ref_width] = False
-        valid[-ref_width:] = False
+
+    if active_only and ref_width > 0:
+
+        valid[:ref_width, :] = False
+        valid[-ref_width:, :] = False
+
         valid[:, :ref_width] = False
         valid[:, -ref_width:] = False
-    if subtract_global and valid.any():
-        img -= np.median(img[valid])
+
+    # --------------------------------------------------------
+    # Helper: masked median
+    # --------------------------------------------------------
+    def masked_median(data, mask, axis=None):
+
+        with warnings.catch_warnings():
+
+            warnings.simplefilter(
+                "ignore",
+                category=RuntimeWarning,
+            )
+
+            offset = np.nanmedian(
+                np.where(mask, data, np.nan),
+                axis=axis,
+            )
+
+        # No correction where no valid samples exist.
+        return np.where(
+            np.isfinite(offset),
+            offset,
+            0.0,
+        )
+
+    # --------------------------------------------------------
+    # 1. Global offset correction
+    # --------------------------------------------------------
+    if subtract_global:
+
+        global_offset = masked_median(
+            img,
+            valid,
+        )
+
+        img -= global_offset
+
+    # --------------------------------------------------------
+    # 2. Amplifier-wise offset correction
+    # --------------------------------------------------------
     if subtract_amp:
+
         for ch in range(n_channels):
-            sl = slice(ch * (nx // n_channels), (ch + 1) * (nx // n_channels))
-            m = valid[:, sl]
-            if m.any():
-                img[:, sl] -= np.median(img[:, sl][m])
+
+            sl = slice(
+                ch * channel_width,
+                (ch + 1) * channel_width,
+            )
+
+            amp_offset = masked_median(
+                img[:, sl],
+                valid[:, sl],
+            )
+
+            img[:, sl] -= amp_offset
+
+    # --------------------------------------------------------
+    # 3. Full-detector row correction
+    # --------------------------------------------------------
     if subtract_row:
+
+        row_offset = masked_median(
+            img,
+            valid,
+            axis=1,
+        )
+
+        img -= row_offset[:, None]
+
+    # --------------------------------------------------------
+    # 4. Channel-wise row correction
+    # --------------------------------------------------------
+    if subtract_channel_row:
+
+        for ch in range(n_channels):
+
+            sl = slice(
+                ch * channel_width,
+                (ch + 1) * channel_width,
+            )
+
+            channel_data = img[:, sl]
+            channel_valid = valid[:, sl]
+
+            channel_row_offset = masked_median(
+                channel_data,
+                channel_valid,
+                axis=1,
+            )
+
+            img[:, sl] -= channel_row_offset[:, None]
+
+    # --------------------------------------------------------
+    # 5. Column-wise offset correction
+    # --------------------------------------------------------
+    if subtract_col:
+
+        col_offset = masked_median(
+            img,
+            valid,
+            axis=0,
+        )
+
+        img -= col_offset[None, :]
+
+    return img
+
+def subtract_common_offsetsss(
+    image,
+    n_channels=4,
+    subtract_global=False,
+    subtract_amp=False,
+    subtract_row=False,
+    ref_width=4,
+    active_only=True,
+    subtract_col=False,
+):
+    """
+    Remove residual common offsets from a 2D detector image.
+
+    Corrections are applied sequentially:
+        1. Global median
+        2. Amplifier-wise median
+        3. Row-wise median
+        4. Column-wise median
+
+    Reference pixels are excluded from offset estimation
+    when active_only=True.
+
+    The input image is not modified.
+    """
+
+    img = np.asarray(image, dtype=np.float64).copy()
+
+    if (
+        img.ndim != 2
+        or n_channels < 1
+        or img.shape[1] % n_channels
+    ):
+        raise ValueError(
+            "Expected a 2D image with width divisible "
+            "by n_channels."
+        )
+
+    ny, nx = img.shape
+
+    if not 0 <= ref_width < min(ny, nx) // 2:
+        raise ValueError("Invalid ref_width.")
+
+    valid = np.isfinite(img)
+
+    # -----------------------------------------------------
+    # Exclude reference pixels from offset estimation
+    # -----------------------------------------------------
+    if active_only and ref_width:
+
+        valid[:ref_width, :] = False
+        valid[-ref_width:, :] = False
+        valid[:, :ref_width] = False
+        valid[:, -ref_width:] = False
+
+    # -----------------------------------------------------
+    # 1. Global offset correction
+    # -----------------------------------------------------
+    if subtract_global and valid.any():
+
+        global_offset = np.median(img[valid])
+
+        img -= global_offset
+
+    # -----------------------------------------------------
+    # 2. Amplifier-wise offset correction
+    # -----------------------------------------------------
+    if subtract_amp:
+
+        channel_width = nx // n_channels
+
+        for ch in range(n_channels):
+
+            sl = slice(
+                ch * channel_width,
+                (ch + 1) * channel_width,
+            )
+
+            m = valid[:, sl]
+
+            if m.any():
+
+                amp_offset = np.median(
+                    img[:, sl][m]
+                )
+
+                img[:, sl] -= amp_offset
+
+    # -----------------------------------------------------
+    # 3. Row-wise offset correction
+    # -----------------------------------------------------
+    if subtract_row:
+
         for y in range(ny):
-            if valid[y].any():
-                img[y] -= np.median(img[y, valid[y]])
+
+            if valid[y, :].any():
+
+                row_offset = np.median(
+                    img[y, valid[y, :]]
+                )
+
+                img[y, :] -= row_offset
+
+    # -----------------------------------------------------
+    # 4. Column-wise offset correction
+    # -----------------------------------------------------
+    if subtract_col:
+
+        for x in range(nx):
+
+            if valid[:, x].any():
+
+                col_offset = np.median(
+                    img[valid[:, x], x]
+                )
+
+                img[:, x] -= col_offset
+
     return img
 
 
@@ -159,6 +643,8 @@ def readnoise_from_full_dark_ramps(
     subtract_global=True,
     subtract_amp=False,
     subtract_row=True,
+    subtract_col=False,
+    subtract_channel_row=False,
     exclude_ref_pixels=False,
     initial_readnoise=None,
     dark_current=None,
@@ -504,7 +990,7 @@ def readnoise_from_full_dark_ramps(
     report(f"Row correction       : {subtract_row}")
     report(f"Sigma clipping       : {use_clipping}")
     report(f"Photon subtraction   : {dark_current is not None}")
-
+    report(f"Column correction    : {subtract_col}")
     # =====================================================
     # 7. Construct one corrected CDS image
     # =====================================================
@@ -514,13 +1000,10 @@ def readnoise_from_full_dark_ramps(
         cds = (
             np.asarray(
                 rn_data[file_index, read_index + 1],
-                dtype=np.float64
-            )
+                dtype=np.float64)
             - np.asarray(
                 rn_data[file_index, read_index],
-                dtype=np.float64
-            )
-        )
+                dtype=np.float64))
 
         cds = subtract_common_offsets(
             cds,
@@ -528,9 +1011,10 @@ def readnoise_from_full_dark_ramps(
             subtract_global=subtract_global,
             subtract_amp=subtract_amp,
             subtract_row=subtract_row,
+            subtract_col=subtract_col,
+            subtract_channel_row=subtract_channel_row,
             ref_width=ref_width,
-            active_only=not exclude_ref_pixels
-        )
+            active_only=True)
 
         return cds
 
@@ -838,7 +1322,7 @@ def readnoise_from_full_dark_ramps(
     )
 
     report("\nREAD-NOISE DISTRIBUTION")
-
+    report(f"Channel row correction: {subtract_channel_row}")
     for p in [
         0, 1, 5, 16, 25, 50,
         75, 84, 95, 99, 100
@@ -922,7 +1406,10 @@ def readnoise_from_full_dark_ramps(
         bool(use_clipping),
         "CDS outlier rejection enabled"
     )
-
+    hdr["SUBCOL"] = (
+        bool(subtract_col),
+        "Column-wise CDS offset subtraction")
+    
     hdr["CLIPSIG"] = (
         float(clip_sigma)
         if use_clipping else "N/A",
@@ -1029,6 +1516,7 @@ def readnoise_from_cds_dark_exposures(
     subtract_global=True,
     subtract_amp=True,
     subtract_row=True,
+    subtract_channel_row=True,
     exclude_ref_pixels=False,
     clip_sigma=50.0,
     min_good=2,

@@ -287,6 +287,7 @@ def main():
     framework.context.gain_img_slow = scales_config.gain_img_slow
 
     framework.context.subtract_row_median = scales_config.subtract_row_median
+    framework.context.subtract_col_median = scales_config.subtract_col_median
     framework.context.do_swap = scales_config.do_swap
     framework.context.nchans = scales_config.nchans
     framework.context.altcol = scales_config.altcol

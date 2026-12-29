@@ -337,6 +337,7 @@ def main():
     framework.context.min_lin_reads = scales_config.min_lin_reads
 
     framework.context.create_bpm = scales_config.create_bpm
+    framework.context.mclock = scales_config.mclock
     framework.context.bpm_min_darks = scales_config.bpm_min_darks
     framework.context.bpm_min_flats = scales_config.bpm_min_flats
     framework.context.im_dark_spatial_sigma_thresh = scales_config.im_dark_spatial_sigma_thresh
@@ -379,7 +380,8 @@ def main():
     framework.context.rn_sub_global = scales_config.rn_sub_global
     framework.context.rn_sub_amp = scales_config.rn_sub_amp
     framework.context.rn_sub_row = scales_config.rn_sub_row
-    
+    framework.subtract_col_median = scales_config.subtract_col_median
+    framework.subtract_row_median = scales_config.subtract_row_median
 
     # implement the group mode
     if args.group_mode is True:
