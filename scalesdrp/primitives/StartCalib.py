@@ -440,7 +440,6 @@ class StartCalib(BasePrimitive):
                     gain = gain)
 
             self.action.args.ccddata.header['RNFILE'] = (os.path.basename(readnoise),'Readnoise map used')
-            self.action.args.ccddata.chisq = chisq
             self.action.args.ccddata.header.add_history('Ramp fitting completed.')
 
         fit_info = (
@@ -450,6 +449,12 @@ class StartCalib(BasePrimitive):
             fit_info.get("failed_mask")
             if fit_info is not None else None)
         bpm_diag = None
+
+        reduced_chisq = scbasic.calculate_reduced_chisq(
+            chisq=chisq,
+            dof=fit_info.get("dof"),
+            failed_mask=fit_info.get("failed_mask"),
+            chi_valid=fit_info.get("chi_valid"))
 
         if self.config.instrument.apply_bpm == True:
             final_ramp, final_uncert, bpm_diag = (
@@ -478,15 +483,6 @@ class StartCalib(BasePrimitive):
             self.action.args.ccddata.header.add_history('Bad pixel correction applied.')
             #self.action.args.ccddata.header['HISTORY'] =(f'bad pixel map applied using {os.path.basename(bpm)}')
             self.logger.info("+++++++++++ Bad pixel correction completed +++++++++++")
-
-            plot_path = scbasic.plot_bad_pixel_correction_comparison(
-                slope_before=final_slope,
-                slope_after=final_ramp,
-                output_dir=plot_dir,
-                filename=f"{self.action.args.name}_bpm_comp.png",
-                title="SCALES — Bad-Pixel Correction",
-                unit="DN/s",
-                show=False)
         else:
             self.logger.info("+++++++++++ Bad pixel correction is turned off +++++++++++")
             final_ramp = final_slope
@@ -526,7 +522,7 @@ class StartCalib(BasePrimitive):
         self.action.args.ccddata.uncertainty = StdDevUncertainty(final_uncert.astype(np.float32))
 
         if chisq is not None:
-            self.action.args.ccddata.chisq = chisq.astype(np.float32)
+            self.action.args.ccddata.chisq = reduced_chisq.astype(np.float32)
         else:
             self.action.args.ccddata.chisq = None
 
@@ -592,6 +588,21 @@ class StartCalib(BasePrimitive):
             except Exception as e:
                 self.logger.warning(f"Ramp recovery QC cards not written: {e}")
 
+        fig, axes, diagnostics = scbasic.plot_l1_diagnostics(
+            slope=self.action.args.ccddata.data,
+            uncertainty=self.action.args.ccddata.uncertainty,
+            chisq=self.action.args.ccddata.chisq,
+            dq=quality_map,
+            output_dir=plot_dir,
+            filename=f"{self.action.args.name}_L1_diagnostics.png",
+            title="SCALES — L1 Detector Diagnostics",
+            unit="DN/s",
+            reference_width=4,
+            uncertainty_max=1e6,
+            dq_marker_size=1.0,
+            dpi=300,
+            show=False,
+            show_statistics=False)
         scales_fits_writer(
             self.action.args.ccddata,
             table=self.action.args.table,
