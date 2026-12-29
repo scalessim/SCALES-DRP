@@ -5909,6 +5909,7 @@ def validate_saturation_inputs(
 def validate_bpm_inputs(
     proctab,
     output_dir,
+    mclock_input,
     min_darks=5,
     min_flats=5,
     suffix="_L12",
@@ -5995,6 +5996,20 @@ def validate_bpm_inputs(
             f"Processing table is missing columns required "
             f"for BPM grouping: {missing}"
         )
+
+    requested_mclock = str(mclock_input).strip().upper()
+
+    dt = dt[
+        dt["MCLOCK"]
+        .astype(str)
+        .str.strip()
+        .str.upper()
+        .eq(requested_mclock)].copy()
+
+    if len(dt) == 0:
+        raise RuntimeError(
+            f"Cannot create BPM: no {suffix} entries "
+            f"found for MCLOCK={mclock}.")
 
     # Keep only DARK and FLATLAMP
     imtype_upper = (
